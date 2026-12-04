@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "dataset": "finlytics_v1",
+  "time_zone": "UTC",
+  "metrics": {
+    "activation": {
+      "sql": "sql/activation.sql",
+      "audience": "Product",
+      "grain": "One row per plan effective on the first sandbox send.",
+      "parameters": "Select first sandbox sends in [start, stop). Observe activity strictly before cutoff.",
+      "population": "Include an account once its first sandbox send plus 168 hours is strictly before cutoff.",
+      "calculation": "Eligible counts mature accounts. Activated counts eligible accounts whose first production send falls from sandbox entry through hour 168 inclusive. Rate is activated divided by eligible.",
+      "units": "Accounts. Express the derived rate as a percentage.",
+      "missing": "Missing production activity contributes zero activated. A plan with no eligible accounts has no row and its rate is undefined.",
+      "dimensions": ["plan_at_sandbox_entry"]
+    },
+    "overages": {
+      "sql": "sql/overages.sql",
+      "audience": "Finance",
+      "grain": "One row per account with positive excess in the selected service month.",
+      "parameters": "Month is the first day of a completed UTC month. Cutoff is at or after the end of that month and is exclusive for billing and collections.",
+      "population": "Sum sandbox and production recipient sends per account. Apply the last contract effective by the service month.",
+      "calculation": "Excess units equal usage above the account allowance. Billed cents sum issued overage lines for that service month. Collected cents sum those lines once their invoice has a successful payment before cutoff.",
+      "units": "Recipient sends and integer USD cents.",
+      "missing": "Unissued charges and unpaid charges contribute zero to billed and collected respectively. Missing daily rows indicate zero sends only in the completed metering window.",
+      "dimensions": ["account_id", "service_month"]
+    },
+    "recovery": {
+      "sql": "sql/recovery.sql",
+      "audience": "Payments Operations",
+      "grain": "One row per issued invoice outstanding at the original close.",
+      "parameters": "Select invoices issued in [start, close). Follow outcomes strictly before cutoff, with cutoff at or after close.",
+      "population": "Exclude invoices with a successful payment before close. Preserve the resulting invoice IDs throughout follow-up.",
+      "calculation": "Original balance sums base and overage lines. Recovery is the single successful full payment by follow-up. Remaining balance equals original minus recovered. Latest outcome is the most recent attempt before cutoff.",
+      "units": "Integer USD cents and attempt status.",
+      "missing": "Without a successful attempt, recovery is zero. Without any attempt, latest outcome is null.",
+      "dimensions": ["invoice_id", "issue_period", "followup_cutoff"]
+    }
+  }
+}

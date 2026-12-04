@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "dataset": "finlytics_v1",
+  "policy": "Reserve the following intents and their paraphrases for held-out evaluation. Exclude their questions, SQL and answers from retrieval, prompts and development tuning. Assign a mixed case to holdout if it matches any reserved family. Author and label individual cases before the Sprint 7 comparison.",
+  "development_families": ["single-period activation by plan", "monthly account overage reconciliation", "recovery of an invoice cohort across two cutoffs", "activated accounts with both overages and unpaid balances"],
+  "held_out_families": [
+    {"id": "H01", "role": "Product", "intent": "Compare time to production across signup cohorts conditional on activation."},
+    {"id": "H02", "role": "Finance", "intent": "Attribute a change in overage charges across a contract upgrade to quantity and price."},
+    {"id": "H03", "role": "Payments Operations", "intent": "Compare recovery after different numbers of failed collection attempts within an observation window."},
+    {"id": "H04", "role": "Finance", "intent": "Clarify which service month to attribute a collection spanning base and arrears lines to."},
+    {"id": "H05", "role": "Payments Operations", "intent": "Identify requests to infer issuer or bank processing duration without supporting timestamps."},
+    {"id": "H06", "role": "Product", "intent": "Handle a request to drill from an adoption aggregate into restricted individual payment histories."}
+  ]
+}

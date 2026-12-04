@@ -1,0 +1,9 @@
+alembic>=1.14,<2
+SQLAlchemy>=2.0,<2.1
+psycopg[binary]>=3.2,<4
+fastapi>=0.115,<1
+pydantic>=2.7,<3
+uvicorn>=0.32,<1
+PyJWT[crypto]>=2.10,<3
+python-dotenv>=1,<2
+sentence-transformers>=3,<6
