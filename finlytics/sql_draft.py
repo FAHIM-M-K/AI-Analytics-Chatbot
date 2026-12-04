@@ -11,9 +11,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .access import employee_connection
 from .embeddings import encode
+from .reports import SIGNATURES
 from .retrieval import Evidence, add_function_signatures, search
 
-TEMPLATE = Path(__file__).with_name("prompts") / "sql_draft_v1.txt"
+TEMPLATE = Path(__file__).with_name("prompts") / "sql_draft_v2.txt"
 # For byte-based tokenizers, UTF-8 bytes conservatively bound content tokens.
 CONTENT_BYTE_LIMIT = 8000
 
@@ -24,7 +25,7 @@ class Question(BaseModel):
 
 
 class PromptContext(BaseModel):
-    prompt_version: str = "sql_draft_v1"
+    prompt_version: str = "sql_draft_v2"
     evidence: list[Evidence]
     messages: list[dict[str, str]]
 
@@ -48,7 +49,10 @@ def build_prompt(question: str, evidence: list[Evidence]) -> PromptContext:
     instructions = TEMPLATE.read_text(encoding="utf-8").strip()
     selected = []
     def user_message(records):
-        return json.dumps({"question": question, "evidence": [r.model_dump() for r in records]},
+        allowed_functions = [signature.split("(")[0] for report, signature in SIGNATURES.items()
+                             if any(r.evidence_id == f"{report}.interface" for r in records)]
+        return json.dumps({"question": question, "allowed_functions": allowed_functions,
+                           "evidence": [r.model_dump() for r in records]},
                           ensure_ascii=False)
     for record in evidence:
         candidate = user_message([*selected, record])
