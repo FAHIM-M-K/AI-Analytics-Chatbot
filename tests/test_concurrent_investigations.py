@@ -171,6 +171,24 @@ def test_replica_recovery_and_commands(service, monkeypatch):
                 f"Six concurrent duplicate submissions and crash recovery: {time.monotonic() - started:.2f}s"
             )
 
+            refresh = await client.post(
+                "/v1/investigations",
+                headers={"Idempotency-Key": "refresh-october"},
+                json={
+                    "parent_id": result["id"],
+                    "question": "Refresh this report",
+                    "refresh_cutoff": "2026-11-09T00:00:00Z",
+                },
+            )
+            assert refresh.status_code == 202, refresh.text
+            refreshed_job = claim(store)
+            assert str(refreshed_job["id"]) == refresh.json()["id"] != result["id"]
+            await worker.supervise(store, reader, dsn, refreshed_job)
+            updated = (await client.get(refresh.headers["location"])).json()
+            assert updated["state"] == "succeeded", updated
+            assert updated["answer"]["dates"]["cutoff"].startswith("2026-11-09")
+            assert (await client.get(path)).json() == result
+
             path = (await submit("clarification")).headers["location"]
             job = claim(store)
             finish(

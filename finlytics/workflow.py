@@ -76,9 +76,13 @@ def planned_query(action, permitted):
         # The SQL validator allows one report and no GROUP BY. Aggregation
         # therefore produces one overall row, while a projection keeps its grain.
         projection = parse_one("SELECT " + query.projection, read="postgres")
-        sql_shape = "overall" if projection.find(exp.AggFunc) else REPORT_SHAPE[query.report]
+        sql_shape = (
+            "overall" if projection.find(exp.AggFunc) else REPORT_SHAPE[query.report]
+        )
         if action.result_shape != sql_shape:
-            raise ValueError("The SQL result shape does not match the requested grouping")
+            raise ValueError(
+                "The SQL result shape does not match the requested grouping"
+            )
         if action.calculation == "custom_sql":
             return query
     if (
@@ -127,12 +131,21 @@ async def choose_action(messages, model=None, usage=None, reserve=None):
                 break
             if not 0 <= delay <= 60:
                 break
-            await asyncio.sleep(delay)
+            with telemetry.tracer.start_as_current_span(
+                "provider.retry_wait",
+                attributes={
+                    "http.status_code": response.status_code,
+                    "retry.seconds": delay,
+                },
+            ):
+                await asyncio.sleep(delay)
         response.raise_for_status()
     completion = response.json()
     used = completion.get("usage", {}).get("total_tokens", 0)
     telemetry.tokens.record(used)
-    telemetry.trace.get_current_span().set_attribute("model.tokens",used)
+    if telemetry.run_usage.get() is not None:
+        telemetry.run_usage.get().append(used)
+    telemetry.trace.get_current_span().set_attribute("model.tokens", used)
     if usage is not None:
         usage.append(completion.get("usage", {}).get("total_tokens", 0))
     calls = completion["choices"][0]["message"]["tool_calls"]
@@ -168,9 +181,17 @@ def investigation_graph(db, dsn, job, parent, planner=choose_action, on_progress
         if job.get("refresh_cutoff"):
             # The saved SQL was emitted by execute_report. Reuse its projection only.
             saved = parent["answer"]
-            return {"action": Action(kind="report",report=saved["report"],
-                dates={**saved["dates"],"cutoff":job["refresh_cutoff"].isoformat()},
-                evidence_ids=saved["evidence_ids"])}
+            return {
+                "action": Action(
+                    kind="report",
+                    report=saved["report"],
+                    dates={
+                        **saved["dates"],
+                        "cutoff": job["refresh_cutoff"].isoformat(),
+                    },
+                    evidence_ids=saved["evidence_ids"],
+                )
+            }
         if job.get("checkpoint") and not state.get("retry"):
             return {"action": Action.model_validate(job["checkpoint"])}
         data = json.loads(state["context"]["messages"][1]["content"])
@@ -215,11 +236,11 @@ def investigation_graph(db, dsn, job, parent, planner=choose_action, on_progress
         ).read_text(encoding="utf-8")
         with telemetry.tracer.start_as_current_span("model.plan"):
             action = await planner(
-            [
-                {"role": "system", "content": instructions},
-                {"role": "user", "content": json.dumps(data)},
-            ]
-        )
+                [
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": json.dumps(data)},
+                ]
+            )
         return {"action": action}
 
     async def execute(state):
@@ -247,8 +268,12 @@ def investigation_graph(db, dsn, job, parent, planner=choose_action, on_progress
             if job.get("refresh_cutoff"):
                 if action.report not in reports:
                     raise QueryDenied("Report unavailable")
-                projection = parent["answer"]["sql"].removeprefix("SELECT ").split(" FROM reporting.",1)[0]
-                query = ReportQuery(action.report,action.dates,projection)
+                projection = (
+                    parent["answer"]["sql"]
+                    .removeprefix("SELECT ")
+                    .split(" FROM reporting.", 1)[0]
+                )
+                query = ReportQuery(action.report, action.dates, projection)
                 if action.report == "activation":
                     previous = None
             else:

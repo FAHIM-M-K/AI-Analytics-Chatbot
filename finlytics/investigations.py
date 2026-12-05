@@ -71,13 +71,13 @@ def register_routes(app, db, store, identify):
         if not scope[1]:
             raise HTTPException(403, "No reports available")
         if body.refresh_cutoff and not body.parent_id:
-            raise HTTPException(422,"A refresh needs a prior investigation")
+            raise HTTPException(422, "A refresh needs a prior investigation")
         values = {
             **employee,
             "id": uuid4(),
             "key": idempotency_key,
-            "traceparent":carrier(),
-            "cutoff":body.refresh_cutoff,
+            "traceparent": carrier(),
+            "cutoff": body.refresh_cutoff,
             "question": body.question,
             "parent": body.parent_id,
             "team": scope[0],
@@ -90,8 +90,15 @@ def register_routes(app, db, store, identify):
                 check_scope(parent, scope)
                 if body.refresh_cutoff:
                     answer = parent["answer"] or {}
-                    if answer.get("status") != "answered" or body.refresh_cutoff <= datetime.fromisoformat(answer["dates"]["cutoff"]):
-                        raise HTTPException(409,"Refresh requires an answered report and a later cutoff")
+                    if answer.get(
+                        "status"
+                    ) != "answered" or body.refresh_cutoff <= datetime.fromisoformat(
+                        answer["dates"]["cutoff"]
+                    ):
+                        raise HTTPException(
+                            409,
+                            "Refresh requires an answered report and a later cutoff",
+                        )
                 if parent["state"] != "succeeded":
                     raise HTTPException(409, "Parent investigation must complete first")
             conn.execute(
@@ -115,12 +122,18 @@ def register_routes(app, db, store, identify):
                 .one()
             )
             check_scope(job, scope)
-            if (job["question"], job["parent_id"], job["refresh_cutoff"]) != (body.question, body.parent_id, body.refresh_cutoff):
+            if (job["question"], job["parent_id"], job["refresh_cutoff"]) != (
+                body.question,
+                body.parent_id,
+                body.refresh_cutoff,
+            ):
                 raise HTTPException(
                     409, "Key already used for a different investigation"
                 )
         location = request.url_for("investigation_status", job_id=str(job["id"])).path
-        tracer.start_span("investigation.accepted", attributes={"investigation.id":str(job["id"])}).end()
+        tracer.start_span(
+            "investigation.accepted", attributes={"investigation.id": str(job["id"])}
+        ).end()
         response.headers["Location"] = location
         return {"id": job["id"], "status_url": location}
 

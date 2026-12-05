@@ -1,10 +1,20 @@
 """Version cached snapshots and carry trace context through the queue."""
+
 from alembic import op
 
 revision = "0008_cache_revision"
 down_revision = "0007_job_lifecycle"
-TABLES = ["ingestion." + name for name in
-          ("invoice", "invoice_line", "payment_attempt", "account", "daily_usage", "subscription_term")]
+TABLES = [
+    "ingestion." + name
+    for name in (
+        "invoice",
+        "invoice_line",
+        "payment_attempt",
+        "account",
+        "daily_usage",
+        "subscription_term",
+    )
+]
 TABLES += ["reporting.report_catalog", "reporting.evidence"]
 
 
@@ -26,10 +36,14 @@ def upgrade():
         GRANT INSERT ON app.investigation_audit TO fin_job_store;
     """)
     for table in TABLES:
-        op.execute(f"CREATE TRIGGER advance_cache_revision AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON {table} FOR EACH STATEMENT EXECUTE FUNCTION reporting.advance_cache_revision()")
+        op.execute(
+            f"CREATE TRIGGER advance_cache_revision AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON {table} FOR EACH STATEMENT EXECUTE FUNCTION reporting.advance_cache_revision()"
+        )
 
 
 def downgrade():
     for table in TABLES:
         op.execute(f"DROP TRIGGER advance_cache_revision ON {table}")
-    op.execute("DROP FUNCTION reporting.advance_cache_revision(); DROP TABLE reporting.cache_revision, app.investigation_audit; ALTER TABLE app.investigation DROP COLUMN traceparent, DROP COLUMN refresh_cutoff")
+    op.execute(
+        "DROP FUNCTION reporting.advance_cache_revision(); DROP TABLE reporting.cache_revision, app.investigation_audit; ALTER TABLE app.investigation DROP COLUMN traceparent, DROP COLUMN refresh_cutoff"
+    )

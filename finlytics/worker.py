@@ -63,10 +63,14 @@ async def process(store, db, dsn, job):
             finish(store, job, status, answer)
     except HTTPException as error:
         if error.status_code == 503 and job["attempts"] < 3:
-            change(store,job,"state='queued', available_at=now()+interval '2 seconds', lease_id=NULL, lease_until=NULL")
+            change(
+                store,
+                job,
+                "state='queued', available_at=now()+interval '2 seconds', lease_id=NULL, lease_until=NULL",
+            )
             return
         status = "busy" if error.status_code == 503 else "denied"
-        finish(store,job,"failed",{"status":status,"message":str(error.detail)})
+        finish(store, job, "failed", {"status": status, "message": str(error.detail)})
     except QueryDenied as error:
         finish(store, job, "failed", {"status": "denied", "message": str(error)})
     except ClaimLost:
@@ -108,15 +112,29 @@ async def process(store, db, dsn, job):
 
 
 async def supervise(store, db, dsn, job):
-    context = telemetry.propagator.extract({"traceparent":job.get("traceparent") or ""})
-    seconds = (datetime.now(timezone.utc)-job["available_at"]).total_seconds()
-    telemetry.queue_wait.record(max(0,seconds))
-    with telemetry.tracer.start_as_current_span("worker.attempt",context=context,attributes={
-            "investigation.id":str(job["id"]), "queue.wait_seconds":max(0,seconds)}):
-        await _supervise(store,db,dsn,job)
+    context = telemetry.propagator.extract(
+        {"traceparent": job.get("traceparent") or ""}
+    )
+    seconds = (datetime.now(timezone.utc) - job["available_at"]).total_seconds()
+    telemetry.queue_wait.record(max(0, seconds))
+    with telemetry.tracer.start_as_current_span(
+        "worker.attempt",
+        context=context,
+        attributes={
+            "investigation.id": str(job["id"]),
+            "queue.wait_seconds": max(0, seconds),
+        },
+    ):
+        usage = []
+        token = telemetry.run_usage.set(usage)
+        try:
+            await _supervise(store, db, dsn, job)
+        finally:
+            telemetry.run_tokens.record(sum(usage))
+            telemetry.run_usage.reset(token)
 
 
-async def _supervise(store,db,dsn,job):
+async def _supervise(store, db, dsn, job):
     work = asyncio.create_task(process(store, db, dsn, job))
     try:
         while not work.done():
@@ -157,7 +175,11 @@ async def run():
     try:
         while not stopping.is_set():
             with store.connect() as conn:
-                age = conn.scalar(text("SELECT extract(epoch FROM now()-min(created_at)) FROM app.investigation WHERE state='queued'"))
+                age = conn.scalar(
+                    text(
+                        "SELECT extract(epoch FROM now()-min(created_at)) FROM app.investigation WHERE state='queued'"
+                    )
+                )
                 telemetry.oldest.set(float(age or 0))
             job = claim(store)
             if job:

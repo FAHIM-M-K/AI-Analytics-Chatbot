@@ -146,7 +146,7 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
             query = text(f"SELECT * FROM reporting.{name}({ARGS[name]})")
             revision = tuple(conn.execute(text(REVISION)).one())
             entry = CacheEntry("report", revision, CATALOG["version"], CATALOG["dataset"],
-                               principal, conn.scalar(text("SELECT reporting.employee_team()")), name, dates.model_dump(mode="json"))
+                               principal, conn.scalar(text("SELECT reporting.employee_team()")), name, dates.model_dump())
             rows = entry.read()
             if rows is None:
                 reserve_read(conn)

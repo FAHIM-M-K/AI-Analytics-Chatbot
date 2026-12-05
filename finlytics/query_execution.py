@@ -164,17 +164,30 @@ async def execute_report(dsn, identity, team, query, parent=None):
         if not await permitted.fetchone():
             raise QueryDenied("Permission changed")
         version = await (await conn.execute(REVISION)).fetchone()
-        entry = CacheEntry("investigation-report", version, CATALOG["version"], CATALOG["dataset"],
-                           identity, team, statement, args, parent and parent["original_cutoff"])
+        entry = CacheEntry(
+            "investigation-report",
+            version,
+            CATALOG["version"],
+            CATALOG["dataset"],
+            identity,
+            team,
+            statement,
+            args,
+            parent and parent["original_cutoff"],
+        )
         cached = await asyncio.to_thread(entry.read)
         if cached is not None:
             return cached
         for slot in range(SLOTS):
-            reserved = await (await conn.execute("SELECT pg_try_advisory_xact_lock(610006,%s) AS ok",(slot,))).fetchone()
+            reserved = await (
+                await conn.execute(
+                    "SELECT pg_try_advisory_xact_lock(610006,%s) AS ok", (slot,)
+                )
+            ).fetchone()
             if reserved["ok"]:
                 break
         else:
-            raise HTTPException(503,"Report read capacity reached")
+            raise HTTPException(503, "Report read capacity reached")
         with tracer.start_as_current_span("sql.report"):
             rows = await (await conn.execute(statement, args)).fetchall()
         cohort = []
