@@ -66,11 +66,22 @@ def build_prompt(question: str, evidence: list[Evidence]) -> PromptContext:
 
 
 def prepare_context(engine, employee: dict, question: str) -> PromptContext:
-    vector = encode([question])[0]
+    from .cache import CacheEntry, REVISION, reserve_read
+    from sqlalchemy import text
     with employee_connection(engine, employee) as connection:
+        scope = connection.execute(text("SELECT department,report_id FROM reporting.report_catalog ORDER BY report_id")).tuples().all()
+        revision = connection.execute(text(REVISION)).one()
+        entry = CacheEntry("catalog", question, employee, [tuple(row) for row in scope], tuple(revision))
+        found = entry.read()
+        if found is not None:
+            return PromptContext.model_validate(found)
+        reserve_read(connection)
+        vector = encode([question])[0]
         ranked = search(connection, question, vector)
         evidence = add_function_signatures(connection, ranked)
-    return build_prompt(question, evidence)
+    context = build_prompt(question, evidence)
+    entry.save(context.model_dump(mode="json"))
+    return context
 
 
 class DraftUnavailable(Exception):

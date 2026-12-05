@@ -1,5 +1,6 @@
 """Route an investigation, validate its proposed action, and return database evidence."""
 
+from . import telemetry
 import asyncio
 import json
 import os
@@ -88,7 +89,7 @@ def planned_query(action, permitted):
     return query
 
 
-async def choose_action(messages, model=None, usage=None):
+async def choose_action(messages, model=None, usage=None, reserve=None):
     key = os.getenv("GROQ_API_KEY") or dotenv_values(".env").get("GROQ_API_KEY")
     tool = {
         "type": "function",
@@ -108,11 +109,16 @@ async def choose_action(messages, model=None, usage=None):
     }
     async with httpx.AsyncClient(timeout=45) as client:
         for attempt in range(2):
+            if reserve:
+                await asyncio.to_thread(reserve, messages)
             response = await client.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": "Bearer " + key},
                 json=payload,
             )
+            if response.status_code == 429:
+                telemetry.throttled.add(1)
+                telemetry.tracer.start_span("provider.throttled").end()
             if attempt or response.status_code not in (429, 503):
                 break
             try:
@@ -124,6 +130,9 @@ async def choose_action(messages, model=None, usage=None):
             await asyncio.sleep(delay)
         response.raise_for_status()
     completion = response.json()
+    used = completion.get("usage", {}).get("total_tokens", 0)
+    telemetry.tokens.record(used)
+    telemetry.trace.get_current_span().set_attribute("model.tokens",used)
     if usage is not None:
         usage.append(completion.get("usage", {}).get("total_tokens", 0))
     calls = completion["choices"][0]["message"]["tool_calls"]
@@ -139,14 +148,31 @@ class State(TypedDict, total=False):
     retry: str
 
 
-def investigation_graph(db, dsn, job, parent, planner=choose_action):
+def investigation_graph(db, dsn, job, parent, planner=choose_action, on_progress=None):
     identity = {key: job[key] for key in ("issuer", "subject")}
 
     async def retrieve(state):
-        context = await lookup_evidence(db, identity, job["id"], job["question"])
+        question = job["question"]
+        if job.get("refresh_cutoff"):
+            question = parent["question"]
+        if job.get("clarifications"):
+            latest_reply = job["clarifications"][-1]["reply"]
+            question = (question[:650] + "\n" + latest_reply[:349]).strip()
+        with telemetry.tracer.start_as_current_span("catalog.retrieve"):
+            context = await lookup_evidence(db, identity, job["id"], question)
+        if on_progress:
+            await asyncio.to_thread(on_progress, "context_retrieved")
         return {"context": context.model_dump()}
 
     async def plan(state):
+        if job.get("refresh_cutoff"):
+            # The saved SQL was emitted by execute_report. Reuse its projection only.
+            saved = parent["answer"]
+            return {"action": Action(kind="report",report=saved["report"],
+                dates={**saved["dates"],"cutoff":job["refresh_cutoff"].isoformat()},
+                evidence_ids=saved["evidence_ids"])}
+        if job.get("checkpoint") and not state.get("retry"):
+            return {"action": Action.model_validate(job["checkpoint"])}
         data = json.loads(state["context"]["messages"][1]["content"])
         data["report_contracts"] = [
             {
@@ -182,10 +208,13 @@ def investigation_graph(db, dsn, job, parent, planner=choose_action):
                 )
         if state.get("retry"):
             data["correction"] = state["retry"]
+        if job.get("clarifications"):
+            data["clarifications"] = job["clarifications"]
         instructions = (
             Path(__file__).with_name("prompts") / "investigation_v2.txt"
         ).read_text(encoding="utf-8")
-        action = await planner(
+        with telemetry.tracer.start_as_current_span("model.plan"):
+            action = await planner(
             [
                 {"role": "system", "content": instructions},
                 {"role": "user", "content": json.dumps(data)},
@@ -215,13 +244,23 @@ def investigation_graph(db, dsn, job, parent, planner=choose_action):
         if not action.evidence_ids or not set(action.evidence_ids) <= ids:
             raise QueryDenied("Missing or unknown evidence citation")
         try:
-            query = planned_query(action, reports)
+            if job.get("refresh_cutoff"):
+                if action.report not in reports:
+                    raise QueryDenied("Report unavailable")
+                projection = parent["answer"]["sql"].removeprefix("SELECT ").split(" FROM reporting.",1)[0]
+                query = ReportQuery(action.report,action.dates,projection)
+                if action.report == "activation":
+                    previous = None
+            else:
+                query = planned_query(action, reports)
         except QueryDenied:
             raise
         except (ValidationError, ValueError) as error:
             if state.get("retry"):
                 raise QueryDenied("Invalid report parameters or result shape")
             return {"retry": str(error)[:400]}
+        if on_progress:
+            await asyncio.to_thread(on_progress, "query_running", action)
         answer = await execute_report(dsn, identity, job["department"], query, previous)
         answer["evidence_ids"] = action.evidence_ids
         answer["catalog_revision"] = records[0]["catalog_revision"]

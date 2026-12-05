@@ -9,6 +9,11 @@ services:
       - "127.0.0.1:55432:5432"
     volumes:
       - finlytics_db:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    ports:
+      - "127.0.0.1:56379:6379"
   eval-db:
     profiles: ["evaluation"]
     image: pgvector/pgvector:0.8.7-pg16-trixie

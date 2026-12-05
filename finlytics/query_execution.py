@@ -1,6 +1,9 @@
 """Compile a small analytical SELECT language into a parameterized report query."""
 
+import asyncio
 import json
+from .cache import CacheEntry, REVISION, SLOTS, tracer
+from fastapi import HTTPException
 import re
 from dataclasses import dataclass
 
@@ -160,7 +163,20 @@ async def execute_report(dsn, identity, team, query, parent=None):
         )
         if not await permitted.fetchone():
             raise QueryDenied("Permission changed")
-        rows = await (await conn.execute(statement, args)).fetchall()
+        version = await (await conn.execute(REVISION)).fetchone()
+        entry = CacheEntry("investigation-report", version, CATALOG["version"], CATALOG["dataset"],
+                           identity, team, statement, args, parent and parent["original_cutoff"])
+        cached = await asyncio.to_thread(entry.read)
+        if cached is not None:
+            return cached
+        for slot in range(SLOTS):
+            reserved = await (await conn.execute("SELECT pg_try_advisory_xact_lock(610006,%s) AS ok",(slot,))).fetchone()
+            if reserved["ok"]:
+                break
+        else:
+            raise HTTPException(503,"Report read capacity reached")
+        with tracer.start_as_current_span("sql.report"):
+            rows = await (await conn.execute(statement, args)).fetchall()
         cohort = []
         if cohort_key:
             records = await (
@@ -187,4 +203,5 @@ async def execute_report(dsn, identity, team, query, parent=None):
     )
     if len(json.dumps(answer).encode()) > 256000:
         raise QueryDenied("Result exceeds the response size limit")
+    await asyncio.to_thread(entry.save, answer)
     return answer

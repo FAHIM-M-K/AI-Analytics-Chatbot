@@ -1,3 +1,6 @@
+import time
+from . import telemetry
+from .cache import CacheEntry, REVISION, reserve_read
 import json
 import logging
 import os
@@ -26,6 +29,7 @@ logger = logging.getLogger("uvicorn.error")
 
 
 def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, pool_size=4, job_url=None):
+    telemetry.configure()
     issuer = issuer or os.environ["OIDC_ISSUER"]
     oidc = issuer + "/protocol/openid-connect"
     keys = key_client or jwt.PyJWKClient(oidc + "/certs", timeout=3)
@@ -57,6 +61,7 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
             raise HTTPException(503, "Identity provider unavailable") from None
         except jwt.PyJWTError:
             raise HTTPException(401, "Invalid access token", headers={"WWW-Authenticate": "Bearer"}) from None
+        request.state.token_expiry = claims["exp"]
         request.state.subject = claims["sub"]
         return {"issuer": issuer, "subject": claims["sub"]}
 
@@ -75,7 +80,12 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
     async def record_request(request, call_next):
         rid = str(uuid4())
         request.state.request_id = rid
-        response = await call_next(request)
+        started = time.monotonic()
+        with telemetry.tracer.start_as_current_span("http.request"):
+            response = await call_next(request)
+        telemetry.latency.record(time.monotonic()-started, {"method":request.method})
+        for name, engine in (("report",db),("audit",audit),("jobs",jobs)):
+            telemetry.pool_use.set(engine.pool.checkedout()/engine.pool.size(), {"pool":name})
         path = request.url.path
         analysis_paths = {"/v1/analysis/context", "/v1/analysis/draft"}
         investigation_path = path == "/v1/investigations" or path.startswith("/v1/investigations/")
@@ -134,7 +144,15 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
             if not allowed:
                 raise HTTPException(403, "Report access denied")
             query = text(f"SELECT * FROM reporting.{name}({ARGS[name]})")
-            rows = [dict(row) for row in conn.execute(query, dates.model_dump()).mappings()]
+            revision = tuple(conn.execute(text(REVISION)).one())
+            entry = CacheEntry("report", revision, CATALOG["version"], CATALOG["dataset"],
+                               principal, conn.scalar(text("SELECT reporting.employee_team()")), name, dates.model_dump(mode="json"))
+            rows = entry.read()
+            if rows is None:
+                reserve_read(conn)
+                with telemetry.tracer.start_as_current_span("sql.report"):
+                    rows = [dict(row) for row in conn.execute(query, dates.model_dump()).mappings()]
+                entry.save(rows)
         if name == "activation":
             for row in rows:
                 row["activation_percent"] = round(Activation(**row).raw_percent, 2)

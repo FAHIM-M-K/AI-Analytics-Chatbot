@@ -4,6 +4,9 @@ jobs:
   postgres:
     runs-on: ubuntu-latest
     services:
+      redis:
+        image: redis:7-alpine
+        ports: ["56379:6379"]
       db:
         image: pgvector/pgvector:0.8.7-pg16-trixie
         env:
