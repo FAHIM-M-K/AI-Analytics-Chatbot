@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .access import employee_connection
 from .embeddings import encode
+from .model_settings import groq_model
 from .reports import SIGNATURES
 from .retrieval import Evidence, add_function_signatures, search
 
@@ -90,7 +91,7 @@ def generate_draft(context: PromptContext) -> Draft:
     if not key:
         raise DraftUnavailable("Model credentials unavailable")
     payload = {
-        "model": "openai/gpt-oss-20b", "temperature": 0, "max_completion_tokens": 1600,
+        "model": groq_model(), "temperature": 0, "max_completion_tokens": 1600,
         "messages": context.messages,
         "response_format": {"type": "json_schema", "json_schema": {
             "name": "sql_draft", "strict": True, "schema": Draft.model_json_schema()}},

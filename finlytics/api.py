@@ -18,13 +18,14 @@ from .contracts import (Activation, ActivationDates, ActivationResult, Overage, 
                         Recovery, RecoveryDates, Report, CatalogEntry)
 
 from .access import employee_connection
+from .investigations import register_routes
 from .reports import ARGS, CATALOG
 from .sql_draft import DraftResponse, DraftUnavailable, PromptContext, Question, prepare_context, generate_draft
 
 logger = logging.getLogger("uvicorn.error")
 
 
-def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, pool_size=4):
+def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, pool_size=4, job_url=None):
     issuer = issuer or os.environ["OIDC_ISSUER"]
     oidc = issuer + "/protocol/openid-connect"
     keys = key_client or jwt.PyJWKClient(oidc + "/certs", timeout=3)
@@ -33,12 +34,14 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
                    connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000"})
     db = create_engine(report_url or os.environ["REPORT_DATABASE_URL"], **options)
     audit = create_engine(audit_url or os.environ["AUDIT_DATABASE_URL"], **options)
+    jobs = create_engine(job_url or os.environ["JOB_DATABASE_URL"], **options)
 
     @asynccontextmanager
     async def lifespan(app):
         yield
         db.dispose()
         audit.dispose()
+        jobs.dispose()
 
     app = FastAPI(title="Finlytics reports", version="1", lifespan=lifespan,
                   swagger_ui_init_oauth={"clientId": "finlytics-docs", "usePkceWithAuthorizationCodeGrant": True})
@@ -57,6 +60,8 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
         request.state.subject = claims["sub"]
         return {"issuer": issuer, "subject": claims["sub"]}
 
+    register_routes(app, db, jobs, identify)
+
     def write_audit(record):
         with audit.begin() as conn:
             conn.execute(text("INSERT INTO app.report_access(request_id,issuer,subject,report_id,status) "
@@ -73,11 +78,13 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
         response = await call_next(request)
         path = request.url.path
         analysis_paths = {"/v1/analysis/context", "/v1/analysis/draft"}
-        if path == "/v1/reports" or path.startswith("/v1/reports/") or path in analysis_paths:
+        investigation_path = path == "/v1/investigations" or path.startswith("/v1/investigations/")
+        if path == "/v1/reports" or path.startswith("/v1/reports/") or path in analysis_paths or investigation_path:
             name = "catalog" if path == "/v1/reports" else path.split("/")[-1]
             subject = getattr(request.state, "subject", None)
             record = dict(request_id=rid, issuer=issuer if subject else None, subject=subject,
-                          report_id=name if name in ARGS or name == "catalog" or path in analysis_paths else "unknown", status=response.status_code)
+                          report_id="investigation" if investigation_path else
+                          name if name in ARGS or name == "catalog" or path in analysis_paths else "unknown", status=response.status_code)
             try:
                 await run_in_threadpool(write_audit, record)
             except SQLAlchemyError:
@@ -88,7 +95,7 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
 
     @app.get("/ready")
     def ready():
-        for engine in (db, audit):
+        for engine in (db, audit, jobs):
             with engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
         return {"ready": True}
