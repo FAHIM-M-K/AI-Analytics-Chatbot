@@ -67,7 +67,12 @@ class CacheEntry:
                         outcome = "hit"
                         return json.loads(value)
                     self.locked = bool(
-                        client().set(self.key + ":lock", self.token, nx=True, ex=5)
+                        client().eval("""
+                            if redis.call('EXISTS',KEYS[1]) == 0 then
+                                return redis.call('SET',KEYS[2],ARGV[1],'NX','EX',5)
+                            end
+                            return false
+                        """,2,self.key,self.key+":lock",self.token)
                     )
                     if self.locked:
                         outcome = "miss"
@@ -85,6 +90,18 @@ class CacheEntry:
                 span.set_attribute("cache.outcome", outcome)
                 lookups.add(1, {"outcome": outcome})
 
+    def release(self):
+        if self.locked:
+            try:
+                client().eval(
+                    "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end",
+                    1, self.key + ":lock", self.token,
+                )
+            except RedisError:
+                pass
+            finally:
+                self.locked = False
+
     def save(self, value):
         if self.locked:
             try:
@@ -101,6 +118,7 @@ class CacheEntry:
                     self.token,
                     json.dumps(jsonable_encoder(value)),
                 )
+                self.locked = False
             except RedisError:
                 pass
 

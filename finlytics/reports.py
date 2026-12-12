@@ -5,10 +5,10 @@ from pathlib import Path
 REPORTING_DIR = Path(__file__).resolve().parents[1] / "reporting"
 CATALOG = json.loads((REPORTING_DIR / "metrics_v1.json").read_text(encoding="utf-8"))
 
-ARGS = {
-    "activation": ":start,:stop,:cutoff",
-    "overages": ":month,:cutoff",
-    "recovery": ":start,:close,:cutoff",
+ARGUMENTS = {
+    "activation": ("start", "stop", "cutoff"),
+    "overages": ("month", "cutoff"),
+    "recovery": ("start", "close", "cutoff"),
 }
 
 SIGNATURES = {

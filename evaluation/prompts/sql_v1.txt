@@ -1,1 +1,0 @@
-Return JSON with sql containing one read-only PostgreSQL SELECT answering the question, or {"no_match":true}. Use only the permitted table function with typed literal arguments. For detail reports return every result column in declared order. Use one column for a percentage.

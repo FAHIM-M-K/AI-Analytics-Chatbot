@@ -2,7 +2,12 @@ from datetime import date, timezone
 from decimal import Decimal
 from typing import Generic, TypeVar
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+
+class Question(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    question: str = Field(min_length=3, max_length=1000)
 
 
 class Dates(BaseModel):

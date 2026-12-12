@@ -1,6 +1,8 @@
 """Integration tests against a migrated, disposable PostgreSQL database named *_test."""
 
+import asyncio
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
@@ -91,62 +93,36 @@ def service():
             job_url=url.set(username=jobs, password=password),
         )
 
+    def sign(user, **claims):
+        payload = {
+            "iss": ISS,
+            "sub": prefix + user,
+            "aud": "finlytics-api",
+            "typ": "Bearer",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=5),
+        }
+        return jwt.encode(payload | claims, key, algorithm="RS256")
+
     with TestClient(replica()) as client:
 
-        def get(
-            user,
-            name=None,
-            dates=None,
-            *,
-            analysis=None,
-            investigation=None,
-            request_key=None,
-            body=None,
-            **claims,
-        ):
-            payload = dict(
-                iss=ISS,
-                sub=prefix + user,
-                aud="finlytics-api",
-                typ="Bearer",
-                exp=datetime.now(timezone.utc) + timedelta(minutes=5),
-            )
-            token = jwt.encode(payload | claims, key, algorithm="RS256")
-            if investigation is not None:
-                headers = {"Authorization": "Bearer " + token}
-                if body is None:
-                    return client.get(
-                        "/v1/investigations/" + investigation, headers=headers
-                    )
-                headers["Idempotency-Key"] = request_key
-                return client.post("/v1/investigations", json=body, headers=headers)
+        def get(user, name=None, dates=None, *, analysis=None, body=None, **claims):
+            headers = {"Authorization": "Bearer " + sign(user, **claims)}
             if analysis:
                 return client.post(
-                    "/v1/analysis/" + analysis,
-                    json=body,
-                    headers={"Authorization": "Bearer " + token},
+                    "/v1/analysis/" + analysis, json=body, headers=headers
                 )
             path = "/v1/reports" if name is None else "/v1/reports/" + name
             return client.get(
                 path,
                 params=DATES.get(name) if dates is None else dates,
-                headers={"Authorization": "Bearer " + token},
+                headers=headers,
             )
 
         get.replica = replica
-        get.sign = lambda user: jwt.encode(
-            dict(
-                iss=ISS,
-                sub=prefix + user,
-                aud="finlytics-api",
-                typ="Bearer",
-                exp=datetime.now(timezone.utc) + timedelta(minutes=5),
-            ),
-            key,
-            algorithm="RS256",
-        )
+        get.sign = sign
         get.jobs_url = url.set(username=jobs, password=password)
         get.reader_url = url.set(username=reader, password=password)
+        get.dsn = get.reader_url.set(drivername="postgresql").render_as_string(hide_password=False)
         yield get, owner, prefix
     with owner.begin() as c:
         for login in (reader, writer, jobs):
@@ -154,3 +130,36 @@ def service():
                 sql.SQL("DROP ROLE {}").format(sql.Identifier(login))
             )
     owner.dispose()
+
+
+@pytest.fixture
+def published_evidence(service, monkeypatch):
+    from finlytics.evidence import context, index_evidence
+
+    _, owner, _ = service
+
+    def vectors(texts):
+        return [[1.0] + [0.0] * 383 for _ in texts]
+
+    monkeypatch.setattr(index_evidence, "encode", vectors)
+    monkeypatch.setattr(context, "encode", vectors)
+    index_evidence.publish(owner)
+
+
+def run_async(coroutine):
+    # psycopg requires a selector event loop on Windows.
+    factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    with asyncio.Runner(loop_factory=factory) as runner:
+        return runner.run(coroutine)
+
+
+@pytest.fixture
+def worker_engines(service):
+    get, _, _ = service
+    store = create_engine(get.jobs_url)
+    reader = create_engine(get.reader_url, pool_size=1, max_overflow=0, pool_timeout=1)
+    try:
+        yield store, reader
+    finally:
+        store.dispose()
+        reader.dispose()

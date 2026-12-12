@@ -1,29 +1,36 @@
+import asyncio
 import time
+from functools import partial
 from . import telemetry
 from .cache import CacheEntry, REVISION, reserve_read
 import json
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import OAuth2AuthorizationCodeBearer
+from fastapi.staticfiles import StaticFiles
 from jwt.exceptions import PyJWKClientConnectionError
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from .contracts import (Activation, ActivationDates, ActivationResult, Overage, OverageDates,
-                        Recovery, RecoveryDates, Report, CatalogEntry)
+                        Question, Recovery, RecoveryDates, Report, CatalogEntry)
+from .model_settings import groq_model
 
 from .access import employee_connection
+from .evidence.context import PromptContext, prepare_context
 from .investigations import register_routes
-from .reports import ARGS, CATALOG
-from .sql_draft import DraftResponse, DraftUnavailable, PromptContext, Question, prepare_context, generate_draft
+from .job_queue import ProviderBusy, ProviderRequestTooLarge, reserve_model_call
+from .reports import ARGUMENTS, CATALOG
+from .sql_draft import DraftResponse, DraftUnavailable, generate_draft
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -32,7 +39,8 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
     telemetry.configure()
     issuer = issuer or os.environ["OIDC_ISSUER"]
     oidc = issuer + "/protocol/openid-connect"
-    keys = key_client or jwt.PyJWKClient(oidc + "/certs", timeout=3)
+    jwks_url = os.getenv("OIDC_JWKS_URL", oidc + "/certs")
+    keys = key_client or jwt.PyJWKClient(jwks_url, timeout=3)
     oauth = OAuth2AuthorizationCodeBearer(authorizationUrl=oidc + "/auth", tokenUrl=oidc + "/token")
     options = dict(pool_size=pool_size, max_overflow=0, pool_timeout=3, pool_pre_ping=True,
                    connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000"})
@@ -67,6 +75,26 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
 
     register_routes(app, db, jobs, identify)
 
+    web_dist = Path(os.getenv("FINLYTICS_WEB_DIR", Path(__file__).resolve().parents[1] / "frontend" / "dist"))
+    assets_dir = web_dist / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    def home():
+        index = web_dist / "index.html"
+        if not index.is_file():
+            raise HTTPException(503, "Frontend bundle not built. Run npm run build in frontend/.")
+        return FileResponse(index)
+
+    @app.get("/v1/auth/config")
+    def auth_config():
+        return {
+            "issuer": issuer,
+            "client_id": os.getenv("OIDC_WEB_CLIENT", "finlytics-web"),
+            "model": groq_model(),
+        }
+
     def write_audit(record):
         with audit.begin() as conn:
             conn.execute(text("INSERT INTO app.report_access(request_id,issuer,subject,report_id,status) "
@@ -94,14 +122,28 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
             subject = getattr(request.state, "subject", None)
             record = dict(request_id=rid, issuer=issuer if subject else None, subject=subject,
                           report_id="investigation" if investigation_path else
-                          name if name in ARGS or name == "catalog" or path in analysis_paths else "unknown", status=response.status_code)
+                          name if name in ARGUMENTS or name == "catalog" or path in analysis_paths else "unknown", status=response.status_code)
             try:
                 await run_in_threadpool(write_audit, record)
             except SQLAlchemyError:
-                response = JSONResponse({"detail": "Audit unavailable"}, status_code=503)
+                logger.warning("Request audit unavailable for %s", rid)
+                if not getattr(request.state, "mutation_committed", False):
+                    response = JSONResponse({"detail": "Audit unavailable"}, status_code=503)
             logger.info(json.dumps(dict(request_id=rid, report_id=record["report_id"], status=response.status_code)))
         response.headers["X-Request-ID"] = rid
+        if path == "/":
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+                f"base-uri 'none'; connect-src 'self' {issuer.rstrip('/')}/"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
+        elif investigation_path:
+            response.headers["Cache-Control"] = "no-store"
         return response
+
+    @app.get("/live")
+    def live():
+        return {"alive": True}
 
     @app.get("/ready")
     def ready():
@@ -115,10 +157,17 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
         return prepare_context(db, employee, body.question)
 
     @app.post("/v1/analysis/draft", response_model=DraftResponse)
-    def question_draft(body: Question, employee=Depends(identify)):
-        context = prepare_context(db, employee, body.question)
+    async def question_draft(body: Question, employee=Depends(identify)):
         try:
-            proposal = generate_draft(context)
+            async with asyncio.timeout(20):
+                context = await run_in_threadpool(prepare_context, db, employee, body.question)
+                proposal = await generate_draft(context, partial(reserve_model_call, jobs))
+        except ProviderBusy:
+            raise HTTPException(429, "Model budget exhausted", headers={"Retry-After": "60"}) from None
+        except ProviderRequestTooLarge:
+            raise HTTPException(422, "Question and context exceed the model budget") from None
+        except TimeoutError:
+            raise HTTPException(504, "Draft timed out") from None
         except DraftUnavailable as error:
             raise HTTPException(503, str(error)) from None
         return DraftResponse(
@@ -143,16 +192,20 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
             ), {"name": name})
             if not allowed:
                 raise HTTPException(403, "Report access denied")
-            query = text(f"SELECT * FROM reporting.{name}({ARGS[name]})")
+            parameters = ", ".join(f":{field}" for field in ARGUMENTS[name])
+            query = text(f"SELECT * FROM reporting.{name}({parameters})")
             revision = tuple(conn.execute(text(REVISION)).one())
             entry = CacheEntry("report", revision, CATALOG["version"], CATALOG["dataset"],
                                principal, conn.scalar(text("SELECT reporting.employee_team()")), name, dates.model_dump())
             rows = entry.read()
             if rows is None:
-                reserve_read(conn)
-                with telemetry.tracer.start_as_current_span("sql.report"):
-                    rows = [dict(row) for row in conn.execute(query, dates.model_dump()).mappings()]
-                entry.save(rows)
+                try:
+                    reserve_read(conn)
+                    with telemetry.tracer.start_as_current_span("sql.report"):
+                        rows = [dict(row) for row in conn.execute(query, dates.model_dump()).mappings()]
+                    entry.save(rows)
+                finally:
+                    entry.release()
         if name == "activation":
             for row in rows:
                 row["activation_percent"] = round(Activation(**row).raw_percent, 2)

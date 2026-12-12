@@ -1,0 +1,76 @@
+name: Verify tagged release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    environment: staging
+    env:
+      FINLYTICS_IMAGE: finlytics:${{ github.sha }}
+      PREVIOUS_RELEASE_RUN_ID: ${{ vars.PREVIOUS_RELEASE_RUN_ID }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-release.txt
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m deployment.local_env
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: ${{ env.FINLYTICS_IMAGE }}
+          load: true
+          cache-from: type=gha
+      - name: Deploy and verify controlled smoke tests
+        run: |
+          docker compose --env-file .local/release.env -f compose.release.yaml -f compose.load.yaml up -d --wait --no-build
+          python -m deployment.smoke
+      - name: Download the last verified image for rollback
+        if: env.PREVIOUS_RELEASE_RUN_ID != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.PREVIOUS_RELEASE_RUN_ID }}
+          pattern: finlytics-*
+          merge-multiple: true
+          path: previous-release
+      - name: Verify rollback against the current database
+        if: env.PREVIOUS_RELEASE_RUN_ID != ''
+        run: |
+          gzip -dc previous-release/finlytics-image.tar.gz | docker load
+          previous_id=$(cat previous-release/image-id.txt)
+          [[ "$previous_id" =~ ^sha256:[a-f0-9]{64}$ ]]
+          docker tag "$previous_id" finlytics:rollback
+          FINLYTICS_IMAGE=finlytics:rollback docker compose --env-file .local/release.env -f compose.release.yaml -f compose.load.yaml up -d --wait --no-build --no-deps api worker
+          python -m deployment.smoke
+      - name: Record first-release rollback status
+        if: env.PREVIOUS_RELEASE_RUN_ID == ''
+        run: echo 'An earlier verified release image is required to rehearse rollback.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify Groq integration on the same image
+        run: |
+          test -n "$GROQ_API_KEY" || { echo 'Set the staging Groq secret to run the release smoke test.'; exit 1; }
+          docker compose --env-file .local/release.env -f compose.release.yaml up -d --wait --no-build --remove-orphans
+          python -m deployment.smoke --mode live
+      - name: Save the verified image
+        run: |
+          docker image inspect "$FINLYTICS_IMAGE" --format '{{.Id}}' > image-id.txt
+          docker save "$FINLYTICS_IMAGE" | gzip -1 > finlytics-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: finlytics-${{ github.sha }}
+          compression-level: 0
+          path: |
+            image-id.txt
+            finlytics-image.tar.gz
+      - if: failure()
+        run: docker compose --env-file .local/release.env -f compose.release.yaml ps -a

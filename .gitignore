@@ -3,6 +3,9 @@ __pycache__/
 .pytest_cache/
 .venv/
 .env
-scripts/
+
 data/
 .local/
+
+frontend/node_modules/
+frontend/dist/

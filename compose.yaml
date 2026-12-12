@@ -14,22 +14,6 @@ services:
     command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
     ports:
       - "127.0.0.1:56379:6379"
-  eval-db:
-    profiles: ["evaluation"]
-    image: pgvector/pgvector:0.8.7-pg16-trixie
-    environment:
-      POSTGRES_DB: finlytics_eval
-      POSTGRES_USER: finlytics
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a local database password}
-    ports:
-      - "127.0.0.1:55433:5432"
-    tmpfs:
-      - /var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U finlytics -d finlytics_eval"]
-      interval: 2s
-      timeout: 2s
-      retries: 20
   identity:
     image: quay.io/keycloak/keycloak:26.8.2
     command: ["start-dev", "--import-realm"]

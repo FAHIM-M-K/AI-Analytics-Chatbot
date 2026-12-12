@@ -6,7 +6,10 @@ from . import telemetry
 import asyncio
 import signal
 import random
+from email.utils import parsedate_to_datetime
+from math import isfinite
 from functools import partial
+from pathlib import Path
 from fastapi import HTTPException
 import logging
 import os
@@ -15,6 +18,7 @@ import httpx
 from .job_queue import (
     ClaimLost,
     ProviderBusy,
+    ProviderRequestTooLarge,
     change,
     claim,
     finish,
@@ -31,6 +35,27 @@ from .query_execution import QueryDenied
 from .workflow import choose_action, investigation_graph
 
 logger = logging.getLogger(__name__)
+
+
+def mark_healthy():
+    path = os.getenv("WORKER_HEARTBEAT_FILE")
+    if path:
+        Path(path).touch()
+
+
+def retry_after(response):
+    value = response.headers.get("retry-after")
+    default = 10 if response.status_code in (429, 503) else 0
+    if not value:
+        return default
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return default
+    return max(0, seconds) if isfinite(seconds) else default
 
 
 async def process(store, db, dsn, job):
@@ -50,7 +75,10 @@ async def process(store, db, dsn, job):
             check_scope(job, permissions(db, identity))
             progress(store, job, name, action)
 
-        planner = partial(choose_action, reserve=partial(reserve_model_call, store))
+        planner = partial(
+            choose_action, reserve=partial(reserve_model_call, store),
+            endpoint=os.getenv("INVESTIGATION_MODEL_URL"),
+        )
         graph = investigation_graph(db, dsn, job, parent, planner, stage)
         async with asyncio.timeout(210):
             state = await graph.ainvoke({})
@@ -75,21 +103,27 @@ async def process(store, db, dsn, job):
         finish(store, job, "failed", {"status": "denied", "message": str(error)})
     except ClaimLost:
         return
-    except (ProviderBusy, httpx.HTTPError, TimeoutError) as error:
+    except ProviderBusy:
+        change(
+            store,
+            job,
+            "state='queued', attempts=attempts-1, "
+            "available_at=date_trunc('minute', clock_timestamp())+interval '1 minute' "
+            "+:jitter * interval '1 second', lease_id=NULL, lease_until=NULL",
+            {"jitter": random.uniform(0.1, 1)},
+        )
+    except ProviderRequestTooLarge:
+        finish(store, job, "failed", {
+            "status": "provider_error", "message": "Question and context exceed the model budget"
+        })
+    except (httpx.HTTPError, TimeoutError) as error:
         transient = not isinstance(
             error, httpx.HTTPStatusError
         ) or error.response.status_code in (429, 500, 502, 503, 504)
         if transient and job["attempts"] < 3:
             backoff = random.uniform(1, 2 ** job["attempts"])
-            if isinstance(error, ProviderBusy):
-                backoff += 60
             if isinstance(error, httpx.HTTPStatusError):
-                try:
-                    backoff = max(
-                        backoff, float(error.response.headers.get("retry-after", 0))
-                    )
-                except ValueError:
-                    pass
+                backoff = max(backoff, retry_after(error.response))
             change(
                 store,
                 job,
@@ -141,6 +175,7 @@ async def _supervise(store, db, dsn, job):
             done, _ = await asyncio.wait({work}, timeout=8)
             if not done:
                 await asyncio.to_thread(heartbeat, store, job)
+                mark_healthy()
         await work
     except ClaimLost:
         pass
@@ -182,6 +217,7 @@ async def run():
                 )
                 telemetry.oldest.set(float(age or 0))
             job = claim(store)
+            mark_healthy()
             if job:
                 await supervise(store, db, dsn, job)
             else:

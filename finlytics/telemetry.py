@@ -35,6 +35,7 @@ latency = meter.create_histogram(
     ),
 )
 queue_wait = meter.create_histogram("finlytics.queue.wait", unit="s")
+admission_lock_wait = meter.create_histogram("finlytics.admission.lock_wait", unit="s")
 oldest = meter.create_gauge("finlytics.queue.oldest", unit="s")
 pool_use = meter.create_gauge("finlytics.pool.utilization")
 throttled = meter.create_counter("finlytics.model.throttled")

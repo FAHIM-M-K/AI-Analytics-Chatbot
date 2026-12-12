@@ -2,10 +2,13 @@
 
 import json
 import os
+from time import monotonic
 from uuid import uuid4
 
 from fastapi import HTTPException
 from sqlalchemy import text
+
+from .telemetry import admission_lock_wait
 
 ACTIVE_CLAIM = """id=:id AND state='running' AND lease_id=:lease
                    AND lease_until > clock_timestamp() AND deadline > clock_timestamp()"""
@@ -19,9 +22,17 @@ class ProviderBusy(Exception):
     pass
 
 
+class ProviderRequestTooLarge(Exception):
+    pass
+
+
 def admit(conn, employee, request_key=None):
     # Serialize only submission transactions. All API replicas share this lock.
-    conn.execute(text("SELECT pg_advisory_xact_lock(5190501)"))
+    started = monotonic()
+    try:
+        conn.execute(text("SELECT pg_advisory_xact_lock(5190501)"))
+    finally:
+        admission_lock_wait.record(monotonic() - started)
     if request_key is not None and conn.scalar(
         text("""
         SELECT EXISTS (SELECT FROM app.investigation
@@ -53,6 +64,9 @@ def admit(conn, employee, request_key=None):
 def reserve_model_call(store, messages):
     # UTF-8 bytes conservatively bound message tokens. Include tool schema and output.
     tokens = len(json.dumps(messages, ensure_ascii=False).encode()) + 4000
+    token_limit = int(os.getenv("MODEL_TOKENS_PER_MINUTE", "60000"))
+    if tokens > token_limit:
+        raise ProviderRequestTooLarge()
     with store.begin() as conn:
         conn.execute(
             text(
@@ -68,7 +82,7 @@ def reserve_model_call(store, messages):
         """),
             {
                 "tokens": tokens,
-                "limit": int(os.getenv("MODEL_TOKENS_PER_MINUTE", "60000")),
+                "limit": token_limit,
                 "rpm": int(os.getenv("MODEL_REQUESTS_PER_MINUTE", "15")),
             },
         )

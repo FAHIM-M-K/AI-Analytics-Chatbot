@@ -11,7 +11,7 @@ from fastapi import Depends, Header, HTTPException, Request, Response
 from sqlalchemy import text
 
 from .access import employee_connection
-from .sql_draft import Question
+from .contracts import Question
 
 
 from pydantic import AwareDatetime
@@ -58,7 +58,33 @@ def owned_job(conn, employee, job_id):
     return row
 
 
+class ClarificationReply(Question):
+    prompt_version: int
+
+
+def record_mutation(conn, job_id, team, outcome):
+    conn.execute(text("""
+        INSERT INTO app.investigation_audit (investigation_id, department, outcome)
+        VALUES (:id, :team, :outcome)
+    """), {"id": job_id, "team": team, "outcome": outcome})
+
+
 def register_routes(app, db, store, identify):
+    @app.get("/v1/investigations")
+    def history(employee=Depends(identify)):
+        team, reports = permissions(db, employee)
+        with store.connect() as conn:
+            rows = conn.execute(
+                text("""
+                    SELECT id, question, state, created_at FROM app.investigation
+                    WHERE issuer=:issuer AND subject=:subject AND department=:team
+                        AND required_reports <@ CAST(:reports AS text[])
+                    ORDER BY created_at DESC, id DESC LIMIT 30
+                """),
+                {**employee, "team": team, "reports": reports},
+            ).mappings()
+            return [dict(row) for row in rows]
+
     @app.post("/v1/investigations", status_code=202)
     def submit(
         body: InvestigationRequest,
@@ -99,7 +125,7 @@ def register_routes(app, db, store, identify):
                             409,
                             "Refresh requires an answered report and a later cutoff",
                         )
-                if parent["state"] != "succeeded":
+                if parent["state"] not in ("succeeded", "failed", "cancelled", "expired"):
                     raise HTTPException(409, "Parent investigation must complete first")
             conn.execute(
                 text("""
@@ -130,6 +156,9 @@ def register_routes(app, db, store, identify):
                 raise HTTPException(
                     409, "Key already used for a different investigation"
                 )
+            if job["id"] == values["id"]:
+                record_mutation(conn, job["id"], scope[0], "accepted")
+        request.state.mutation_committed = True
         location = request.url_for("investigation_status", job_id=str(job["id"])).path
         tracer.start_span(
             "investigation.accepted", attributes={"investigation.id": str(job["id"])}
@@ -142,10 +171,19 @@ def register_routes(app, db, store, identify):
         with store.connect() as conn:
             job = owned_job(conn, employee, job_id)
         check_scope(job, permissions(db, employee))
-        return {"id": job_id, "state": job["state"], "answer": job["answer"]}
+        return {
+            "id": job_id,
+            "state": job["state"],
+            "answer": job["answer"],
+            "question": job["question"],
+            "created_at": job["created_at"],
+            "parent_id": job["parent_id"],
+            "clarifications": job["clarifications"],
+            "prompt_version": job["event_number"],
+        }
 
     @app.post("/v1/investigations/{job_id}/cancel")
-    def cancel(job_id: UUID, employee=Depends(identify)):
+    def cancel(job_id: UUID, request: Request, employee=Depends(identify)):
         with store.begin() as conn:
             job = owned_job(conn, employee, job_id)
             check_scope(job, permissions(db, employee))
@@ -163,10 +201,13 @@ def register_routes(app, db, store, identify):
                 and owned_job(conn, employee, job_id)["state"] != "cancelled"
             ):
                 raise HTTPException(409, "Investigation already finished")
+            if updated is not None:
+                record_mutation(conn, job_id, job["department"], "cancelled")
+        request.state.mutation_committed = True
         return {"id": job_id, "state": "cancelled"}
 
     @app.post("/v1/investigations/{job_id}/clarify", status_code=202)
-    def clarify(job_id: UUID, body: Question, employee=Depends(identify)):
+    def clarify(job_id: UUID, body: ClarificationReply, request: Request, employee=Depends(identify)):
         with store.begin() as conn:
             job = owned_job(conn, employee, job_id)
             check_scope(job, permissions(db, employee))
@@ -180,7 +221,7 @@ def register_routes(app, db, store, identify):
             """),
                 {
                     "id": job_id,
-                    "observed": job["event_number"],
+                    "observed": body.prompt_version,
                     "exchange": json.dumps(
                         {
                             "prompt": (job["answer"] or {}).get("message"),
@@ -191,6 +232,8 @@ def register_routes(app, db, store, identify):
             )
             if updated is None:
                 raise HTTPException(409, "Investigation cannot accept clarification")
+            record_mutation(conn, job_id, job["department"], "clarified")
+        request.state.mutation_committed = True
         return {"id": job_id, "state": updated}
 
     @app.get("/v1/investigations/{job_id}/events")
