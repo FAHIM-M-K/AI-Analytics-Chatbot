@@ -1,43 +1,48 @@
 """Run with python -m finlytics.worker from the project root."""
 
-from datetime import datetime, timezone
-from sqlalchemy import text
-from . import telemetry
 import asyncio
-import signal
-import random
-from email.utils import parsedate_to_datetime
-from math import isfinite
-from functools import partial
-from pathlib import Path
-from fastapi import HTTPException
 import logging
 import os
+import random
+import signal
 import sys
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from functools import partial
+from math import isfinite
+from pathlib import Path
+from time import time
+
 import httpx
+from dotenv import load_dotenv
+from fastapi import HTTPException
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import DBAPIError
+
+from . import telemetry
+from .gateway import InvalidModelReply, choose_action, model_client
+from .access import check_scope, permissions
 from .job_queue import (
     ClaimLost,
+    ProviderAttemptsExhausted,
     ProviderBusy,
     ProviderRequestTooLarge,
-    change,
     claim,
     finish,
     heartbeat,
+    owned_job,
     progress,
+    requeue,
     reserve_model_call,
 )
-
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, make_url
-
-from .investigations import owned_job, permissions, check_scope
 from .query_execution import QueryDenied
-from .workflow import choose_action, investigation_graph
+from .workflow import investigation_graph
 
 logger = logging.getLogger(__name__)
 
 
 def mark_healthy():
+    telemetry.worker_heartbeat.set(time())
     path = os.getenv("WORKER_HEARTBEAT_FILE")
     if path:
         Path(path).touch()
@@ -58,8 +63,12 @@ def retry_after(response):
     return max(0, seconds) if isfinite(seconds) else default
 
 
-async def process(store, db, dsn, job):
+async def process(store, db, job, client=None):
     identity = {key: job[key] for key in ("issuer", "subject")}
+
+    def fail(status, message):
+        finish(store, job, "failed", {"status": status, "message": message})
+
     try:
         if job["attempts"] > 3:
             raise QueryDenied("Retry limit reached")
@@ -71,87 +80,88 @@ async def process(store, db, dsn, job):
                 parent = owned_job(conn, identity, job["parent_id"])
             check_scope(parent, scope)
 
-        def stage(name, action=None):
+        def stage(name):
             check_scope(job, permissions(db, identity))
-            progress(store, job, name, action)
+            progress(store, job, name)
 
         planner = partial(
-            choose_action, reserve=partial(reserve_model_call, store),
-            endpoint=os.getenv("INVESTIGATION_MODEL_URL"),
+            choose_action,
+            reserve=partial(reserve_model_call, store, job=job),
+            client=client,
         )
-        graph = investigation_graph(db, dsn, job, parent, planner, stage)
+        graph = investigation_graph(db, identity, job, parent, planner, stage)
         async with asyncio.timeout(210):
             state = await graph.ainvoke({})
         check_scope(job, permissions(db, identity))
         answer = state["answer"]
-        status = (
-            "awaiting_clarification" if answer["status"] == "clarify" else "succeeded"
-        )
-        with telemetry.tracer.start_as_current_span("result.publish"):
-            finish(store, job, status, answer)
+        status = "awaiting_clarification" if answer["status"] == "clarify" else "succeeded"
+        finish(store, job, status, answer)
     except HTTPException as error:
         if error.status_code == 503 and job["attempts"] < 3:
-            change(
-                store,
-                job,
-                "state='queued', available_at=now()+interval '2 seconds', lease_id=NULL, lease_until=NULL",
-            )
+            requeue(store, job, delay=2, reason="resource_busy")
             return
         status = "busy" if error.status_code == 503 else "denied"
-        finish(store, job, "failed", {"status": status, "message": str(error.detail)})
+        fail(status, str(error.detail))
     except QueryDenied as error:
-        finish(store, job, "failed", {"status": "denied", "message": str(error)})
+        fail("denied", str(error))
     except ClaimLost:
         return
     except ProviderBusy:
-        change(
-            store,
-            job,
-            "state='queued', attempts=attempts-1, "
-            "available_at=date_trunc('minute', clock_timestamp())+interval '1 minute' "
-            "+:jitter * interval '1 second', lease_id=NULL, lease_until=NULL",
-            {"jitter": random.uniform(0.1, 1)},
-        )
+        requeue(store, job, random.uniform(0.1, 1), "provider_budget", budget=True)
     except ProviderRequestTooLarge:
-        finish(store, job, "failed", {
-            "status": "provider_error", "message": "Question and context exceed the model budget"
-        })
+        fail("provider_error", "Question and context exceed the model budget")
+    except (InvalidModelReply, ProviderAttemptsExhausted) as error:
+        logger.warning(
+            "Investigation %s could not obtain a plan (%s)",
+            job["id"],
+            type(error).__name__,
+        )
+        message = (
+            "The provider returned a plan that failed validation."
+            if isinstance(error, InvalidModelReply)
+            else "The investigation reached its model attempt limit."
+        )
+        fail("provider_error", message)
     except (httpx.HTTPError, TimeoutError) as error:
-        transient = not isinstance(
-            error, httpx.HTTPStatusError
-        ) or error.response.status_code in (429, 500, 502, 503, 504)
+        transient = not isinstance(error, httpx.HTTPStatusError) or error.response.status_code in (
+            429,
+            500,
+            502,
+            503,
+            504,
+        )
         if transient and job["attempts"] < 3:
             backoff = random.uniform(1, 2 ** job["attempts"])
             if isinstance(error, httpx.HTTPStatusError):
                 backoff = max(backoff, retry_after(error.response))
-            change(
-                store,
-                job,
-                "state='queued', available_at=now()+:delay * interval '1 second', lease_id=NULL, lease_until=NULL",
-                {"delay": backoff},
-            )
+            requeue(store, job, delay=backoff, reason="transient_error")
             return
         logger.warning(
-            "Model request for %s failed (%s)", job["id"], type(error).__name__
+            "Model request for %s failed (%s, HTTP %s)",
+            job["id"],
+            type(error).__name__,
+            error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
         )
-        finish(
-            store,
-            job,
-            "failed",
-            {"status": "provider_error", "message": "Model service unavailable"},
+        fail("provider_error", "Model service unavailable")
+    except DBAPIError as error:
+        sqlstate = getattr(error.orig, "sqlstate", None)
+        logger.warning("Investigation %s failed (database SQLSTATE %s)", job["id"], sqlstate)
+        message = (
+            "The database canceled the report. Try a shorter reporting period."
+            if sqlstate == "57014"
+            else "The database could not complete the investigation."
         )
+        fail("database_error", message)
     except Exception as error:
         logger.warning("Investigation %s failed (%s)", job["id"], type(error).__name__)
         finish(store, job, "failed", {"message": "Investigation could not complete"})
 
 
-async def supervise(store, db, dsn, job):
-    context = telemetry.propagator.extract(
-        {"traceparent": job.get("traceparent") or ""}
-    )
+async def supervise(store, db, job, client, stopping):
+    context = telemetry.propagator.extract({"traceparent": job.get("traceparent") or ""})
     seconds = (datetime.now(timezone.utc) - job["available_at"]).total_seconds()
     telemetry.queue_wait.record(max(0, seconds))
-    with telemetry.tracer.start_as_current_span(
+    with telemetry.span(
         "worker.attempt",
         context=context,
         attributes={
@@ -162,16 +172,25 @@ async def supervise(store, db, dsn, job):
         usage = []
         token = telemetry.run_usage.set(usage)
         try:
-            await _supervise(store, db, dsn, job)
+            await _supervise(store, db, job, client, stopping)
         finally:
             telemetry.run_tokens.record(sum(usage))
             telemetry.run_usage.reset(token)
 
 
-async def _supervise(store, db, dsn, job):
-    work = asyncio.create_task(process(store, db, dsn, job))
+async def _supervise(store, db, job, client, stopping):
+    work = asyncio.create_task(process(store, db, job, client))
+    loop = asyncio.get_running_loop()
+    shutdown_deadline = None
     try:
         while not work.done():
+            if stopping.is_set():
+                shutdown_deadline = shutdown_deadline or loop.time() + 25
+                if loop.time() >= shutdown_deadline:
+                    work.cancel()
+                    await asyncio.gather(work, return_exceptions=True)
+                    await asyncio.to_thread(requeue, store, job)
+                    return
             done, _ = await asyncio.wait({work}, timeout=8)
             if not done:
                 await asyncio.to_thread(heartbeat, store, job)
@@ -187,41 +206,31 @@ async def _supervise(store, db, dsn, job):
 async def run():
     load_dotenv(".local/api.env")
     telemetry.configure()
-    db = create_engine(
-        os.environ["REPORT_DATABASE_URL"], pool_size=2, max_overflow=0, pool_timeout=3
-    )
-    store = create_engine(
-        os.environ["JOB_DATABASE_URL"], pool_size=2, max_overflow=0, pool_timeout=3
-    )
-    dsn = (
-        make_url(os.environ["REPORT_DATABASE_URL"])
-        .set(drivername="postgresql")
-        .render_as_string(hide_password=False)
-    )
+    db = create_engine(os.environ["REPORT_DATABASE_URL"], pool_size=2, max_overflow=0, pool_timeout=3)
+    store = create_engine(os.environ["JOB_DATABASE_URL"], pool_size=2, max_overflow=0, pool_timeout=3)
     stopping = asyncio.Event()
     loop = asyncio.get_running_loop()
 
     def request_stop(*_):
         loop.call_soon_threadsafe(stopping.set)
 
-    previous = {
-        sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)
-    }
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        while not stopping.is_set():
-            with store.connect() as conn:
-                age = conn.scalar(
-                    text(
-                        "SELECT extract(epoch FROM now()-min(created_at)) FROM app.investigation WHERE state='queued'"
+        async with model_client() as client:
+            while not stopping.is_set():
+                with store.connect() as conn:
+                    age = conn.scalar(
+                        text(
+                            "SELECT extract(epoch FROM now()-min(created_at)) FROM app.investigation WHERE state='queued'"
+                        )
                     )
-                )
-                telemetry.oldest.set(float(age or 0))
-            job = claim(store)
-            mark_healthy()
-            if job:
-                await supervise(store, db, dsn, job)
-            else:
-                await asyncio.sleep(1)
+                    telemetry.oldest.set(float(age or 0))
+                job = claim(store)
+                mark_healthy()
+                if job:
+                    await supervise(store, db, job, client, stopping)
+                else:
+                    await asyncio.sleep(1)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

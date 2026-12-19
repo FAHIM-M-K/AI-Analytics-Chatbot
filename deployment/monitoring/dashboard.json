@@ -1,0 +1,54 @@
+{
+  "uid": "finlytics",
+  "title": "Finlytics operations",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1, "title": "Investigation time and API submission time", "type": "timeseries",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8}, "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Investigation p50", "expr": "histogram_quantile(0.50, sum by (le) (rate(finlytics_worker_completion_duration_seconds_bucket[5m])))"},
+        {"refId": "B", "legendFormat": "Investigation p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(finlytics_worker_completion_duration_seconds_bucket[5m])))"},
+        {"refId": "C", "legendFormat": "Submission p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(finlytics_submission_duration_seconds_bucket[5m])))"}
+      ]
+    },
+    {
+      "id": 2, "title": "Queue and provider time", "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 8}, "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [
+        {"refId": "A", "legendFormat": "Oldest queued job", "expr": "max(finlytics_queue_oldest_seconds)"},
+        {"refId": "B", "legendFormat": "Queue wait p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(finlytics_queue_wait_seconds_bucket[5m])))"},
+        {"refId": "C", "legendFormat": "Provider p95", "expr": "histogram_quantile(0.95, sum by (le) (rate(finlytics_model_duration_seconds_bucket[5m])))"}
+      ]
+    },
+    {
+      "id": 3, "title": "Outcomes and retries per minute", "type": "timeseries",
+      "gridPos": {"x": 0, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "{{state}}", "expr": "60 * sum by (state) (rate(finlytics_worker_completions_total[5m]))"},
+        {"refId": "B", "legendFormat": "Retry: {{reason}}", "expr": "60 * sum by (reason) (rate(finlytics_worker_retries_total[5m]))"},
+        {"refId": "C", "legendFormat": "SQL canceled", "expr": "60 * sum(rate(finlytics_sql_cancellations_total[5m]))"}
+      ]
+    },
+    {
+      "id": 4, "title": "Cache and rate limits per minute", "type": "timeseries",
+      "gridPos": {"x": 12, "y": 8, "w": 12, "h": 8},
+      "targets": [
+        {"refId": "A", "legendFormat": "Cache {{outcome}}", "expr": "60 * sum by (outcome) (rate(finlytics_cache_lookups_total[5m]))"},
+        {"refId": "B", "legendFormat": "Throttle: {{source}}", "expr": "60 * sum by (source) (rate(finlytics_model_throttled_total[5m]))"}
+      ]
+    },
+    {
+      "id": 5, "title": "Worker heartbeat age", "type": "timeseries",
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8}, "fieldConfig": {"defaults": {"unit": "s"}},
+      "targets": [{"refId": "A", "legendFormat": "{{instance}}", "expr": "time() - finlytics_worker_heartbeat_seconds"}]
+    },
+    {
+      "id": 6, "title": "Provider tokens per minute", "type": "timeseries",
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "targets": [{"refId": "A", "legendFormat": "Tokens", "expr": "60 * sum(rate(finlytics_model_tokens_sum[5m]))"}]
+    }
+  ]
+}

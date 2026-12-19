@@ -1,18 +1,18 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type FormEvent } from "react";
 import { PanelLeft } from "lucide-react";
 import type {
   AuthConfig,
   CatalogEntry,
+  ConversationSummary,
+  InvestigationDetail,
   InvestigationState,
-  InvestigationSummary,
-  ThreadTurn,
-  UserProfile,
 } from "./types/api";
 import {
   apiFetch,
   fetchAuthConfig,
   fetchCatalog,
-  fetchHistory,
+  fetchConversations,
+  fetchConversationTurns,
   fetchInvestigation,
   formatStage,
 } from "./lib/api";
@@ -37,395 +37,289 @@ const TERMINAL_STATES = new Set<InvestigationState>([
   "awaiting_clarification",
 ]);
 
-const INVESTIGATION_STORAGE_KEY = "finlytics-investigation";
+const THREAD_STORAGE_KEY = "finlytics-investigation";
+
+function upsertTurn(turns: InvestigationDetail[], next: InvestigationDetail) {
+  return turns.some((turn) => turn.id === next.id)
+    ? turns.map((turn) => turn.id === next.id ? next : turn)
+    : [...turns, next];
+}
+
+function rememberThread(threadId: string | null) {
+  const url = new URL(location.href);
+  if (threadId) {
+    url.searchParams.set("investigation", threadId);
+    sessionStorage.setItem(THREAD_STORAGE_KEY, threadId);
+  } else {
+    url.searchParams.delete("investigation");
+    sessionStorage.removeItem(THREAD_STORAGE_KEY);
+  }
+  window.history.replaceState(null, "", url);
+}
+
+
+interface Session {
+  config: AuthConfig;
+  accessToken: string;
+  idToken: string | null;
+  reports: CatalogEntry[];
+  entries: ConversationSummary[];
+  initialThread: string | null;
+}
+
+function errorMessage(error: unknown, fallback: string) {
+  return error instanceof Error ? error.message : fallback;
+}
+
+async function initialize(config: AuthConfig): Promise<Session | null> {
+  const params = new URLSearchParams(location.search);
+  const initialThread = params.get("investigation") || sessionStorage.getItem(THREAD_STORAGE_KEY);
+  if (!params.has("code") && !params.has("error")) {
+    if (hasActiveSessionFlag()) await startSignIn(config, true);
+    clearSessionFlags();
+    return null;
+  }
+  const tokens = await completeSignIn(config, params, initialThread);
+  if (!tokens) {
+    clearSessionFlags();
+    return null;
+  }
+  const [reports, entries] = await Promise.all([
+    fetchCatalog(tokens.accessToken, config), fetchConversations(tokens.accessToken, config),
+  ]);
+  return { config, ...tokens, reports, entries, initialThread };
+}
 
 export function App() {
-  const [authReady, setAuthReady] = useState(false);
   const [config, setConfig] = useState<AuthConfig | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [idToken, setIdToken] = useState<string | null>(null);
-  const [user, setUser] = useState<UserProfile>({
-    name: "Finlytics User",
-    username: "employee",
-    initials: "FU",
-  });
-
-  const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
-  const [history, setHistory] = useState<InvestigationSummary[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [threadTitle, setThreadTitle] = useState("New Chat");
-  const [state, setState] = useState<InvestigationState | "">("");
-  const [statusText, setStatusText] = useState("");
-  const [earlierTurns, setEarlierTurns] = useState<ThreadTurn[]>([]);
-  const [currentTurn, setCurrentTurn] = useState<ThreadTurn | null>(null);
-
-  const [question, setQuestion] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [session, setSession] = useState<Session | null>(null);
+  const [ready, setReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1024);
-
-  const streamAbortRef = useRef<AbortController | null>(null);
-  const promptVersion = useRef<number | null>(null);
-  const pendingRefresh = useRef<{ correlation: string; key: string } | null>(null);
-  const pendingRef = useRef<{ correlation: string; key: string } | null>(null);
-
-  const refreshHistoryList = useCallback(async (token: string, cfg: AuthConfig) => {
-    const entries = await fetchHistory(token, cfg);
-    setHistory(entries);
-    return entries;
-  }, []);
-
-  const loadEarlierChain = useCallback(
-    async (parentId: string, token: string, cfg: AuthConfig, signal: AbortSignal) => {
-      const chain: ThreadTurn[] = [];
-      let cursor: string | null = parentId;
-      while (cursor && chain.length < 12) {
-        try {
-          const detail = await fetchInvestigation(cursor, token, cfg, signal);
-          chain.push({
-            id: detail.id,
-            question: detail.question,
-            clarifications: detail.clarifications,
-            answer: detail.answer,
-            state: detail.state,
-          });
-          cursor = detail.parent_id;
-        } catch (err) {
-          if (signal.aborted) return;
-          const status = (err as { status?: number }).status;
-          if (status === 403 || status === 404) break;
-          throw err;
-        }
-      }
-      if (!signal.aborted) {
-        setEarlierTurns(chain.reverse());
-      }
-    },
-    [],
-  );
-
-  const watchInvestigation = useCallback(
-    async (id: string, token: string, cfg: AuthConfig, signal: AbortSignal) => {
-      let lastEvent = "0";
-      let earlierLoaded = false;
-
-      for (;;) {
-        const job = await fetchInvestigation(id, token, cfg, signal);
-        if (signal.aborted) return;
-
-        promptVersion.current = job.prompt_version;
-        setState(job.state);
-        if (job.question) setThreadTitle(job.question);
-        setCurrentTurn({
-          id: job.id,
-          question: job.question,
-          clarifications: job.clarifications ?? [],
-          answer: job.answer,
-          state: job.state,
-        });
-        setStatusText(job.answer ? "" : formatStage(job.state));
-
-        if (!earlierLoaded && job.parent_id) {
-          earlierLoaded = true;
-          loadEarlierChain(job.parent_id, token, cfg, signal).catch((err) => {
-            if (!signal.aborted) {
-              setError(err instanceof Error ? err.message : "Failed to load earlier turns");
-            }
-          });
-        }
-
-        if (TERMINAL_STATES.has(job.state)) {
-          await refreshHistoryList(token, cfg);
-          return;
-        }
-
-        const response = await apiFetch(`investigations/${id}/events`, token, cfg, {
-          signal,
-          headers: { "Last-Event-ID": lastEvent },
-        });
-        if (!response.body) return;
-
-        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-        let buffer = "";
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done || signal.aborted) break;
-          buffer += value;
-          let end: number;
-          while ((end = buffer.indexOf("\n\n")) >= 0) {
-            const lines = buffer.slice(0, end).split("\n");
-            buffer = buffer.slice(end + 2);
-            const cursor = lines.find((line) => line.startsWith("id: "));
-            const data = lines.find((line) => line.startsWith("data: "));
-            if (cursor) lastEvent = cursor.slice(4);
-            if (data) setStatusText(formatStage(data.slice(6)));
-          }
-        }
-      }
-    },
-    [loadEarlierChain, refreshHistoryList],
-  );
-
-  const selectInvestigation = useCallback(
-    (
-      id: string | null,
-      initialQuestion = "",
-      initialState: InvestigationState | "" = id ? "running" : "",
-      tokenOverride?: string,
-      cfgOverride?: AuthConfig,
-    ) => {
-      streamAbortRef.current?.abort();
-      const controller = new AbortController();
-      streamAbortRef.current = controller;
-
-      promptVersion.current = null;
-      setSelectedId(id);
-      setState(initialState);
-      setSidebarOpen(window.innerWidth >= 1024);
-      setError(null);
-      setQuestion("");
-      setEarlierTurns([]);
-
-      if (id) {
-        setThreadTitle(initialQuestion || "Investigation");
-        setCurrentTurn({
-          id,
-          question: initialQuestion,
-          clarifications: [],
-          answer: null,
-          state: (initialState || "running") as InvestigationState,
-        });
-        setStatusText(initialState ? formatStage(initialState) : "");
-      } else {
-        setThreadTitle("New Chat");
-        setCurrentTurn(null);
-        setStatusText("");
-      }
-
-      const url = new URL(location.href);
-      if (id) {
-        url.searchParams.set("investigation", id);
-        sessionStorage.setItem(INVESTIGATION_STORAGE_KEY, id);
-      } else {
-        url.searchParams.delete("investigation");
-        sessionStorage.removeItem(INVESTIGATION_STORAGE_KEY);
-      }
-      window.history.replaceState(null, "", url);
-
-      const token = tokenOverride ?? accessToken;
-      const cfg = cfgOverride ?? config;
-      if (id && token && cfg) {
-        watchInvestigation(id, token, cfg, controller.signal).catch((err) => {
-          if (!controller.signal.aborted) {
-            setError(err instanceof Error ? err.message : "Connection interrupted");
-            setStatusText("Select the investigation again to reconnect.");
-          }
-        });
-      }
-    },
-    [accessToken, config, watchInvestigation],
-  );
+  const bootstrap = useRef<Promise<Session | null> | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    async function bootstrap() {
-      const params = new URLSearchParams(location.search);
-      const initialId =
-        params.get("investigation") || sessionStorage.getItem(INVESTIGATION_STORAGE_KEY);
-      try {
-        const cfg = await fetchAuthConfig();
-        if (cancelled) return;
-        setConfig(cfg);
-
-        let token: string | null = null;
-        let idTok: string | null = null;
-
-        if (params.has("code") || params.has("error")) {
-          const result = await completeSignIn(cfg, params, initialId);
-          if (result) {
-            token = result.accessToken;
-            idTok = result.idToken;
-          }
-        } else if (hasActiveSessionFlag()) {
-          await startSignIn(cfg, true);
-          return;
-        }
-
-        if (!token) {
-          clearSessionFlags();
-          setAuthReady(true);
-          return;
-        }
-
-        if (cancelled) return;
-        setAccessToken(token);
-        setIdToken(idTok);
-        setUser(decodeJwtProfile(idTok ?? token));
-
-        const [reports, entries] = await Promise.all([
-          fetchCatalog(token, cfg),
-          fetchHistory(token, cfg),
-        ]);
-        if (cancelled) return;
-        setCatalog(reports);
-        setHistory(entries);
-        setAuthReady(true);
-
-        if (initialId) {
-          const match = entries.find((e) => e.id === initialId);
-          selectInvestigation(initialId, match?.question ?? "", "running", token, cfg);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setError(err instanceof Error ? err.message : "Initialization failed");
-          setAuthReady(true);
-        }
-      }
-    }
-
-    bootstrap();
-    return () => {
-      cancelled = true;
-      streamAbortRef.current?.abort();
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    bootstrap.current ??= fetchAuthConfig().then((cfg) => {
+      setConfig(cfg);
+      return initialize(cfg);
+    });
+    bootstrap.current
+      .then((result) => { if (!cancelled) setSession(result); })
+      .catch((error) => { if (!cancelled) setError(errorMessage(error, "Initialization failed")); })
+      .finally(() => { if (!cancelled) setReady(true); });
+    return () => { cancelled = true; };
   }, []);
 
-  useEffect(() => {
-    const onEscape = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && sidebarOpen && window.innerWidth < 1024) {
-        setSidebarOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onEscape);
-    return () => window.removeEventListener("keydown", onEscape);
-  }, [sidebarOpen]);
-
-  const handleSignIn = () => {
-    if (!config) return;
-    setError(null);
-    startSignIn(config).catch((err) => {
-      setError(err instanceof Error ? err.message : "Sign-in failed");
-    });
-  };
-
-  const handleSignOut = () => {
-    streamAbortRef.current?.abort();
-    if (config) performSignOut(config, idToken);
-  };
-
-  const createInvestigation = async (
-    body: { question: string; parent_id?: string; refresh_cutoff?: string },
-    token: string,
-    cfg: AuthConfig,
-  ) => {
-    const pending = body.refresh_cutoff ? pendingRefresh : pendingRef;
-    const correlation = JSON.stringify(body);
-    if (pending.current?.correlation !== correlation) {
-      pending.current = { correlation, key: crypto.randomUUID() };
-    }
-    const attempt = pending.current;
-    const response = await apiFetch("investigations", token, cfg, {
-      body,
-      headers: { "Idempotency-Key": attempt.key },
-    });
-    const created = (await response.json()) as { id: string };
-    if (pending.current === attempt) pending.current = null;
-    return created.id;
-  };
-
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (busy || !accessToken || !config) return;
-    const trimmed = question.trim();
-    if (trimmed.length < 3) return;
-
-    setError(null);
-    const isClarification = state === "awaiting_clarification";
-    const body = {
-      question: trimmed,
-      ...(state === "succeeded" && selectedId ? { parent_id: selectedId } : {}),
-    };
-    setBusy(true);
-    try {
-      if (isClarification && selectedId) {
-        if (promptVersion.current === null) return;
-        await apiFetch(`investigations/${selectedId}/clarify`, accessToken, config, {
-          body: { question: trimmed, prompt_version: promptVersion.current },
-        });
-        selectInvestigation(selectedId, threadTitle, "queued");
-      } else {
-        const id = await createInvestigation(body, accessToken, config);
-        selectInvestigation(id, trimmed, "queued");
-      }
-      await refreshHistoryList(accessToken, config);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Submission failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleRefreshCutoff = async (cutoffIso: string) => {
-    if (busy || !accessToken || !config || !selectedId) return;
-    setError(null);
-    setBusy(true);
-    try {
-      const prompt = `Refresh with cutoff ${cutoffIso}`;
-      const body = { question: prompt, parent_id: selectedId, refresh_cutoff: cutoffIso };
-      const id = await createInvestigation(body, accessToken, config);
-      selectInvestigation(id, prompt, "queued");
-      await refreshHistoryList(accessToken, config);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Refresh failed");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleCancel = async () => {
-    if (!accessToken || !config || !selectedId) return;
-    try {
-      await apiFetch(`investigations/${selectedId}/cancel`, accessToken, config, {
-        method: "POST",
-      });
-      selectInvestigation(selectedId, threadTitle, "cancelled");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Cancel failed");
-    }
-  };
-
-  if (!authReady) {
+  if (!ready) {
     return (
-      <div className="flex h-full items-center justify-center bg-white text-xs text-zinc-400">
-        Loading Finlytics…
+      <div className="flex h-full items-center justify-center bg-white text-xs text-[#697386]">
+        Loading Finlytics.
       </div>
     );
   }
+  if (session) return <Workspace {...session} />;
+  return <SignInView error={error} onSignIn={() => {
+    if (!config) return;
+    setError(null);
+    startSignIn(config).catch((err) => setError(errorMessage(err, "Sign-in failed")));
+  }} />;
+}
 
-  if (!accessToken) {
-    return <SignInView error={error} onSignIn={handleSignIn} />;
+function Workspace({ config, accessToken, idToken, reports: catalog, entries, initialThread }: Session) {
+  const user = decodeJwtProfile(idToken ?? accessToken);
+  const [conversations, setConversations] = useState(entries);
+  const [threadId, setThreadId] = useState<string | null>(initialThread);
+  const [turns, setTurns] = useState<InvestigationDetail[]>([]);
+  const activeJob = turns.at(-1);
+  const activeJobId = activeJob?.id;
+  const state = activeJob?.state ?? "";
+  const [statusText, setStatusText] = useState("");
+  const [question, setQuestion] = useState("");
+  const [loading, setLoading] = useState(Boolean(initialThread));
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1024);
+  const stream = useRef<AbortController | null>(null);
+  const pendingRef = useRef<{ correlation: string; key: string } | null>(null);
+
+  const refreshSidebar = async (signal?: AbortSignal) => {
+    const list = await fetchConversations(accessToken, config);
+    if (!signal?.aborted) setConversations(list);
+  };
+
+  async function watch(job: InvestigationDetail, signal: AbortSignal) {
+    let cursor = "0";
+    try {
+      for (;;) {
+        if (signal.aborted) return;
+        setTurns((prev) => upsertTurn(prev, job));
+        setStatusText(job.answer ? "" : formatStage(job.state));
+        if (TERMINAL_STATES.has(job.state)) {
+          await refreshSidebar(signal);
+          return;
+        }
+        const response = await apiFetch(`investigations/${job.id}/events`, accessToken, config, {
+          signal, headers: { "Last-Event-ID": cursor },
+        });
+        if (!response.body) throw new Error("Progress stream unavailable");
+        const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+        let buffer = "";
+        try {
+          while (!signal.aborted) {
+            const { done, value } = await reader.read();
+            if (done || signal.aborted) break;
+            buffer += value;
+            let end: number;
+            while ((end = buffer.indexOf("\n\n")) >= 0) {
+              for (const line of buffer.slice(0, end).split("\n")) {
+                if (line.startsWith("id: ")) cursor = line.slice(4);
+                if (line.startsWith("data: ")) setStatusText(formatStage(line.slice(6)));
+              }
+              buffer = buffer.slice(end + 2);
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+        if (signal.aborted) return;
+        job = await fetchInvestigation(job.id, accessToken, config, signal);
+      }
+    } catch (err) {
+      if (!signal.aborted) {
+        setError(errorMessage(err, "Connection interrupted"));
+        setStatusText("Select the conversation again to reconnect.");
+      }
+    }
   }
 
-  const turns: ThreadTurn[] = [...earlierTurns, ...(currentTurn ? [currentTurn] : [])];
-  const selectedSummary = history.find((item) => item.id === selectedId);
+  async function openThread(id: string | null, navigate = true) {
+    stream.current?.abort();
+    const controller = new AbortController();
+    stream.current = controller;
+    setThreadId(id);
+    if (navigate) setSidebarOpen(window.innerWidth >= 1024);
+    rememberThread(id);
+    setQuestion("");
+    setError(null);
+    setStatusText("");
+    if (navigate || !id) setTurns([]);
+    setLoading(Boolean(id));
+    if (!id) return;
+    try {
+      const list = await fetchConversationTurns(id, accessToken, config, controller.signal);
+      if (controller.signal.aborted) return;
+      setTurns(list);
+      const latest = list.at(-1);
+      if (latest && !TERMINAL_STATES.has(latest.state)) void watch(latest, controller.signal);
+      else if (latest && !latest.answer) setStatusText(formatStage(latest.state));
+    } catch (err) {
+      if (!controller.signal.aborted) setError(errorMessage(err, "Failed to load conversation"));
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void openThread(initialThread, false);
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && window.innerWidth < 1024) setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", escape);
+    return () => {
+      stream.current?.abort();
+      window.removeEventListener("keydown", escape);
+    };
+    // Authentication and the initial thread are fixed for this mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function mutate(operation: () => Promise<void>, fallback: string) {
+    if (busy || loading) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await operation();
+      await refreshSidebar();
+    } catch (err) {
+      setError(errorMessage(err, fallback));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submit(body: { question: string; thread_id?: string; parent_id?: string; refresh_cutoff?: string }) {
+    const correlation = JSON.stringify(body);
+    if (pendingRef.current?.correlation !== correlation) {
+      pendingRef.current = { correlation, key: crypto.randomUUID() };
+    }
+    const response = await apiFetch("investigations", accessToken, config, {
+      body, headers: { "Idempotency-Key": pendingRef.current.key },
+    });
+    const created = await response.json() as { id: string; thread_id: string };
+    pendingRef.current = null;
+    await openThread(created.thread_id, false);
+  }
+
+  async function handleSubmit(event: FormEvent) {
+    event.preventDefault();
+    const trimmed = question.trim();
+    if (trimmed.length < 3 || (state && !TERMINAL_STATES.has(state))) return;
+    await mutate(async () => {
+      if (state === "awaiting_clarification" && activeJob && threadId) {
+        await apiFetch(`investigations/${activeJob.id}/clarify`, accessToken, config, {
+          body: { question: trimmed, prompt_version: activeJob.prompt_version },
+        });
+        await openThread(threadId, false);
+        return;
+      }
+      const parent = state === "succeeded" ? activeJob :
+        [...turns].reverse().find((turn) => turn.state === "succeeded" && turn.answer?.status === "answered");
+      await submit({
+        question: trimmed,
+        ...(threadId ? { thread_id: threadId } : {}),
+        ...(parent ? { parent_id: parent.id } : {}),
+      });
+    }, "Submission failed");
+  }
+
+  function handleRefreshCutoff(cutoffIso: string) {
+    if (!activeJobId || !threadId) return;
+    void mutate(() => submit({
+      question: "Refresh with cutoff " + cutoffIso,
+      thread_id: threadId, parent_id: activeJobId, refresh_cutoff: cutoffIso,
+    }), "Refresh failed");
+  }
+
+  function handleCancel() {
+    if (!activeJobId || !threadId) return;
+    void mutate(async () => {
+      await apiFetch(`investigations/${activeJobId}/cancel`, accessToken, config, { method: "POST" });
+      await openThread(threadId, false);
+    }, "Cancel failed");
+  }
+
+  const selectedSummary = conversations.find((item) => item.id === threadId);
+
+  const composerProps = {
+    question, state, busy: busy || loading, error,
+    onQuestionChange: setQuestion, onSubmit: handleSubmit, onCancel: handleCancel,
+  } satisfies Omit<ComponentProps<typeof Composer>, "variant">;
 
   return (
-    <div className="flex h-full overflow-hidden bg-white text-[#0d0c08]">
+    <div className="flex h-full overflow-hidden bg-white text-[#0a2540]">
       <Sidebar
         open={sidebarOpen}
         onToggle={() => setSidebarOpen((open) => !open)}
-        entries={history}
-        selectedId={selectedId}
-        busy={busy}
+        entries={conversations}
+        selectedId={threadId}
+        busy={busy || loading}
         user={user}
-        onSelect={(id, q) => selectInvestigation(id, q)}
+        onSelect={(id) => void openThread(id)}
         onNewInvestigation={() => {
           pendingRef.current = null;
-          pendingRefresh.current = null;
-          selectInvestigation(null);
+          void openThread(null);
         }}
-        onSignOut={handleSignOut}
+        onSignOut={() => performSignOut(config, idToken)}
       />
 
       <div className="sunrise-canvas flex min-w-0 flex-1 flex-col">
@@ -440,31 +334,29 @@ export function App() {
             aria-label={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
             aria-expanded={sidebarOpen}
             title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
-            className="rounded-lg p-1.5 text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900"
+            className="rounded-lg p-1.5 text-[#697386] transition hover:bg-[#e3e8ee]/60 hover:text-[#0a2540]"
           >
             <PanelLeft className="h-4 w-4" aria-hidden="true" />
           </button>
         </header>
 
-        {!selectedId ? (
+        {!threadId ? (
           <main className="thin-scroll flex flex-1 flex-col overflow-y-auto">
             <Composer
               variant="welcome"
               catalog={catalog}
-              model={config?.model}
-              question={question}
-              state={state}
-              busy={busy}
-              error={error}
-              onQuestionChange={setQuestion}
-              onSubmit={handleSubmit}
-              onCancel={handleCancel}
+              {...composerProps}
             />
           </main>
         ) : (
           <>
             <main aria-label="Conversation" className="thin-scroll flex-1 overflow-y-auto">
               <ThreadView
+                onReadCitation={async (url) => {
+                  if (!url.startsWith("/v1/policies/")) throw new Error("Evidence unavailable");
+                  const response = await apiFetch(url.slice(4), accessToken, config);
+                  return await response.json();
+                }}
                 turns={turns}
                 createdAt={selectedSummary?.created_at}
                 statusText={statusText}
@@ -473,14 +365,7 @@ export function App() {
             </main>
             <Composer
               variant="dock"
-              model={config?.model}
-              question={question}
-              state={state}
-              busy={busy}
-              error={error}
-              onQuestionChange={setQuestion}
-              onSubmit={handleSubmit}
-              onCancel={handleCancel}
+              {...composerProps}
             />
           </>
         )}

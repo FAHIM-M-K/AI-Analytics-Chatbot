@@ -1,91 +1,82 @@
-"""Assemble permission-scoped evidence for both SQL drafts and investigations."""
+"""Expose the employee-scoped report catalog to the worker over private MCP."""
 
-import json
-from pathlib import Path
+import asyncio
+from datetime import date, datetime
 
-from pydantic import BaseModel
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+from pydantic import BaseModel, Field
 from sqlalchemy import text
 
 from ..access import employee_connection
-from ..cache import CacheEntry, REVISION, reserve_read
-from ..reports import SIGNATURES
-from .embeddings import encode
-from .retrieval import Evidence, add_function_signatures, search
-
-TEMPLATE = Path(__file__).resolve().parents[1] / "prompts" / "sql_draft_v2.txt"
-# For byte-based tokenizers, UTF-8 bytes conservatively bound content tokens.
-CONTENT_BYTE_LIMIT = 8000
+from ..reports import CATALOG, authorized_scope
+from .policy_document import DOCUMENTS, FINANCE_ID, policy_path
 
 
-class PromptContext(BaseModel):
-    prompt_version: str = "sql_draft_v2"
-    evidence: list[Evidence]
-    ranked_ids: list[str] | None = None
-    messages: list[dict[str, str]]
+class MetricEvidence(BaseModel):
+    id: str
+    metric: str
+    title: str
+    definition: str
+    dimensions: tuple[str, ...]
 
 
-def build_prompt(question: str, evidence: list[Evidence]) -> PromptContext:
-    instructions = TEMPLATE.read_text(encoding="utf-8").strip()
-    selected = []
+class CatalogContext(BaseModel):
+    evidence: list[MetricEvidence]
+    scope: str | None
+    last_complete_month: date | None
+    default_cutoff: datetime | None
+    finance_procedure: bool = False
+    knowledge_documents: dict[str, str] = Field(default_factory=dict)
 
-    def user_message(records):
-        allowed_functions = [
-            signature.split("(")[0]
-            for report, signature in SIGNATURES.items()
-            if any(r.evidence_id == f"{report}.interface" for r in records)
-        ]
-        return json.dumps(
-            {
-                "question": question,
-                "allowed_functions": allowed_functions,
-                "evidence": [r.model_dump() for r in records],
-            },
-            ensure_ascii=False,
-        )
 
-    for record in evidence:
-        candidate = user_message([*selected, record])
-        if len((instructions + candidate).encode("utf-8")) <= CONTENT_BYTE_LIMIT:
-            selected.append(record)
-    return PromptContext(
-        evidence=selected,
-        messages=[
-            {"role": "system", "content": instructions},
-            {"role": "user", "content": user_message(selected)},
-        ],
+def metric_evidence(metric):
+    title, definition, dimensions = CATALOG[metric]
+    return MetricEvidence(
+        id=metric + ".definition", metric=metric, title=title, definition=definition, dimensions=dimensions
     )
 
 
-def context_cache_entry(connection, employee, question):
-    scope = connection.execute(text(
-        "SELECT department,report_id FROM reporting.report_catalog ORDER BY report_id"
-    )).tuples().all()
-    revision = connection.execute(text(REVISION)).one()
-    return CacheEntry("catalog", question, employee, [tuple(row) for row in scope], tuple(revision))
+def read_catalog(db, identity):
+    with employee_connection(db, identity) as conn:
+        _, reports, scope = authorized_scope(conn)
+        window = conn.execute(text("SELECT * FROM reporting.dataset_window()")).mappings().one_or_none()
+        visible_hashes = (
+            set(conn.scalars(text("SELECT DISTINCT document_hash FROM reporting.evidence")))
+            if scope
+            else set()
+        )
+
+    documents = {
+        key: document.title
+        for key, document in DOCUMENTS.items()
+        if document.digest in visible_hashes and policy_path(key).is_file()
+    }
+
+    return CatalogContext(
+        evidence=[metric_evidence(metric) for metric in reports],
+        scope=scope,
+        last_complete_month=window["last_month"] if window else None,
+        default_cutoff=window["cutoff"] if window else None,
+        finance_procedure=FINANCE_ID in documents,
+        knowledge_documents={key: title for key, title in documents.items() if key != FINANCE_ID},
+    )
 
 
-def prepare_context(engine, employee: dict, question: str) -> PromptContext:
-    with employee_connection(engine, employee) as connection:
-        entry = context_cache_entry(connection, employee, question)
-    found = entry.read()
-    if found is not None:
-        return PromptContext.model_validate(found)
-    try:
-        vector = encode([question])[0]
-        with employee_connection(engine, employee) as connection:
-            current = context_cache_entry(connection, employee, question)
-            if current.key != entry.key:
-                entry.release()
-                entry = current
-                found = entry.read()
-                if found is not None:
-                    return PromptContext.model_validate(found)
-            reserve_read(connection)
-            ranked = search(connection, question, vector)
-            evidence = add_function_signatures(connection, ranked)
-        context = build_prompt(question, evidence)
-        context.ranked_ids = [record.evidence_id for record in ranked]
-        entry.save(context.model_dump(mode="json"))
-        return context
-    finally:
-        entry.release()
+async def lookup_evidence(db, employee, request_id, *, timeout=10):
+    server = FastMCP("Finlytics reporting catalog")
+
+    @server.tool()
+    async def search_catalog() -> CatalogContext:
+        """Return authorized metric definitions and the available reporting period."""
+        return await asyncio.to_thread(read_catalog, db, employee)
+
+    async with asyncio.timeout(timeout):
+        async with create_connected_server_and_client_session(server) as client:
+            result = await client.call_tool(
+                "search_catalog",
+                meta={"request_id": str(request_id)},
+            )
+            if result.isError:
+                raise RuntimeError("Catalog lookup failed")
+            return CatalogContext.model_validate(result.structuredContent)

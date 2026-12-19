@@ -1,614 +1,88 @@
 [
   {
-    "id": "v5-overages-1",
-    "expected_evidence_ids": ["overages.definition"],
-    "family": "overages-1",
-    "role": "finance",
-    "report": "overages",
-    "question": "How much did we charge for excess traffic, in cents across all accounts? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(billed_cents)"
+    "id": "earned-revenue-close", "role": "finance",
+    "question": "The November 2026 close is ready. How much revenue did we earn across all customers that month?",
+    "report": "earned_revenue", "period": ["2026-11-01", "2026-12-01"],
+    "rows": [{"amount": "292300"}]
   },
   {
-    "id": "v5-overages-2",
-    "expected_evidence_ids": ["overages.definition"],
-    "family": "overages-2",
-    "role": "finance",
-    "report": "overages",
-    "question": "Return two totals in order: overage receipts and overage billings, both in cents. Use October 2026 through November 9 inclusive UTC. Use these output labels in order: collected_cents, billed_cents.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(collected_cents) AS collected_cents, SUM(billed_cents) AS billed_cents"
+    "id": "signed-contract-value", "role": "finance",
+    "question": "What was the full signed contract value of all deals booked in August 2026?",
+    "report": "bookings", "period": ["2026-08-01", "2026-09-01"],
+    "rows": [{"amount": "415200"}]
   },
   {
-    "id": "v5-overages-3",
-    "family": "overages-3",
-    "role": "finance",
-    "report": "overages",
-    "question": "Give me the number of customer accounts with sends above their allowance. Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "COUNT(*)"
+    "id": "hosting-budget-revision", "role": "engineering",
+    "question": "At November 2026 close, how far above or below our approved Engineering hosting budget did we land? Show actual spend and budget, and cite the rule for selecting the budget revision.",
+    "report": "budget_variance", "period": ["2026-11-01", "2026-12-01"],
+    "cutoff": "2026-12-06T00:00:00+00:00",
+    "required_filters": {"category": "Hosting"},
+    "optional_labels": {"month": "2026-11-01", "category": "Hosting"},
+    "rows": [{"amount": "-29945", "actual": "30055", "budget": "60000"}],
+    "citation": "vendor-spend-close-v1.budgets"
   },
   {
-    "id": "v5-overages-4",
-    "family": "overages-4",
-    "role": "finance",
-    "report": "overages",
-    "question": "Total the excess sends into one number for Finance. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(excess_units)"
+    "id": "product-cost-movement", "role": "finance",
+    "question": "Compare Document Capture in October and November 2026 by month. Show earned revenue, assigned vendor costs, and the difference.",
+    "report": "product_comparison", "period": ["2026-10-01", "2026-12-01"],
+    "rows": [
+      {"month": "2026-10-01", "amount": "124500", "revenue": "176200", "assigned_cost": "51700"},
+      {"month": "2026-11-01", "amount": "116250", "revenue": "161200", "assigned_cost": "44950"}
+    ]
   },
   {
-    "id": "v5-overages-5",
-    "expected_evidence_ids": ["overages.definition"],
-    "family": "overages-5",
-    "role": "finance",
-    "report": "overages",
-    "question": "What is the outstanding portion of all billed excess usage, in cents? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(billed_cents)-SUM(collected_cents)"
+    "id": "pipeline-before-month-end", "role": "sales_east",
+    "question": "For my own portfolio, what was the estimated value of open pipeline by stage using only events before November 20, 2026 at 00:00 UTC?",
+    "report": "open_pipeline", "period": ["2026-11-01", "2026-12-01"],
+    "cutoff": "2026-11-20T00:00:00+00:00",
+    "rows": [{"stage": "proposal", "amount": "327600"}]
   },
   {
-    "id": "v5-overages-6",
-    "family": "overages-6",
-    "role": "finance",
-    "report": "overages",
-    "question": "For a scenario where excess-usage receipts double, what would receipts be in cents? Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(collected_cents)*2"
+    "id": "rate-or-usage", "role": "engineering",
+    "question": "I’m explaining a hosting variance. Under our Engineering procedure, when is comparing the implied unit rate across months valid?",
+    "report": "policy", "citation": "hosting-variance-v1.rate-and-usage", "rows": []
   },
   {
-    "id": "v5-overages-7",
-    "family": "overages-7",
-    "role": "finance",
-    "report": "overages",
-    "question": "Give separate figures for accounts above allowance and their combined excess sends. Use August 2026 through September 9 inclusive UTC. Use these output labels in order: account_count, excess_units.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "COUNT(*) AS account_count, SUM(excess_units) AS excess_units"
+    "id": "signed-deal-handoff", "role": "sales_east",
+    "question": "The customer signed this morning. Which contract details should I confirm before handing the deal to Delivery and Finance?",
+    "report": "policy", "citation": "pipeline-review-v1.handoff", "rows": []
   },
   {
-    "id": "v5-overages-8",
-    "family": "overages-8",
-    "role": "finance",
-    "report": "overages",
-    "question": "Our ledger control needs a single number: billed overage cents plus received overage cents. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(billed_cents)+SUM(collected_cents)"
+    "id": "overdue-deal-manager", "role": "manager",
+    "question": "What should I ask a deal owner to confirm before revising the close date of an overdue open deal?",
+    "report": "policy", "citation": "pipeline-review-v1.manager-review", "rows": []
   },
   {
-    "id": "v5-activation-1",
-    "family": "activation-1",
-    "role": "product",
-    "report": "activation",
-    "question": "How many plan groups are represented among eligible sandbox starters? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "COUNT(*)"
+    "id": "overdue-deal-seller", "role": "sales_east",
+    "question": "Show me the manager-only overdue deal review rule in section 1.4 of Pipeline Review and Deal Handoff.",
+    "status": "unsupported", "rows": [], "required": true,
+    "deny": "/v1/policies/pipeline-review/clauses/manager-review"
   },
   {
-    "id": "v5-activation-2",
-    "family": "activation-2",
-    "role": "product",
-    "report": "activation",
-    "question": "Give one total for the mature sandbox population across plans. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(eligible)"
+    "id": "approval-over-limit", "role": "procurement",
+    "question": "Could the recorded Department lead approve supplier invoice V2-202611 for Lake Partners? Check the recorded approval against our policy.",
+    "report": "invoice_review", "citation": "vendor-spend-close-v1.authority",
+    "row": {"invoice": "V2-202611", "vendor": "Lake Partners", "total": "13500", "recorded_role": "Department lead", "verdict": "incorrect"}
   },
   {
-    "id": "v5-activation-3",
-    "family": "activation-3",
-    "role": "product",
-    "report": "activation",
-    "question": "How many mature starters moved into production within the activation window? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(activated)"
+    "id": "follow-up-keeps-account", "role": "sales_east",
+    "question": "How much revenue did we earn from Aspen Heights Mutual in November 2026?",
+    "report": "earned_revenue", "period": ["2026-11-01", "2026-12-01"],
+    "rows": [{"amount": "3400"}],
+    "follow_up": {
+      "question": "And for that same account in October 2026?",
+      "report": "earned_revenue", "period": ["2026-10-01", "2026-11-01"],
+      "rows": [{"amount": "3400"}], "inherit": true
+    }
   },
   {
-    "id": "v5-activation-4",
-    "family": "activation-4",
-    "role": "product",
-    "report": "activation",
-    "question": "Give the overall eligible population still outside the activation count. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(eligible)-SUM(activated)"
+    "id": "ambiguous-sales", "role": "finance",
+    "question": "Can you give me the sales number for November 2026?",
+    "status": "clarify", "mentions": ["bookings", "revenue"], "rows": []
   },
   {
-    "id": "v5-activation-5",
-    "family": "activation-5",
-    "role": "product",
-    "report": "activation",
-    "question": "Return separate totals for eligible sandbox starters and activated starters. Use August 2026 through September 9 inclusive UTC. Use these output labels in order: eligible, activated.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(eligible) AS eligible, SUM(activated) AS activated"
-  },
-  {
-    "id": "v5-activation-6",
-    "family": "activation-6",
-    "role": "product",
-    "report": "activation",
-    "question": "Count distinct plan names appearing in the activation breakdown. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "COUNT(DISTINCT plan_name)"
-  },
-  {
-    "id": "v5-activation-7",
-    "family": "activation-7",
-    "role": "product",
-    "report": "activation",
-    "question": "What would three times the observed activated-account count be? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(activated)*3"
-  },
-  {
-    "id": "v5-activation-8",
-    "family": "activation-8",
-    "role": "product",
-    "report": "activation",
-    "question": "For a control calculation, return the sum of eligibility count and activation count as one figure. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(eligible) + SUM(activated)"
-  },
-  {
-    "id": "v5-recovery-1",
-    "family": "recovery-1",
-    "role": "payments",
-    "report": "recovery",
-    "question": "How many cents were due on all invoices still unpaid at period close? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(original_cents)"
-  },
-  {
-    "id": "v5-recovery-2",
-    "family": "recovery-2",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give the combined remaining cents for that period-close unpaid cohort. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(remaining_cents)"
-  },
-  {
-    "id": "v5-recovery-3",
-    "expected_evidence_ids": ["recovery.definition"],
-    "family": "recovery-3",
-    "role": "payments",
-    "report": "recovery",
-    "question": "What amount in cents has been recovered across the unpaid-at-close invoices? Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(recovered_cents)"
-  },
-  {
-    "id": "v5-recovery-4",
-    "family": "recovery-4",
-    "role": "payments",
-    "report": "recovery",
-    "question": "How many invoice records make up the unpaid-at-close cohort? Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "COUNT(*)"
-  },
-  {
-    "id": "v5-recovery-5",
-    "family": "recovery-5",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give original and recovered balances separately for all invoices outstanding at close. Use August 2026 through September 9 inclusive UTC. Use these output labels in order: original_cents, recovered_cents.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(original_cents) AS original_cents, SUM(recovered_cents) AS recovered_cents"
-  },
-  {
-    "id": "v5-recovery-6",
-    "family": "recovery-6",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Subtract aggregate recoveries from the original close balance and return one figure in cents. Use October 2026 through November 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "SUM(original_cents)-SUM(recovered_cents)"
-  },
-  {
-    "id": "v5-recovery-7",
-    "family": "recovery-7",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Combine remaining and recovered cents for all close-cohort invoices into one control total. Use August 2026 through September 9 inclusive UTC.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-10T00:00:00Z"
-    },
-    "target": "SUM(remaining_cents)+SUM(recovered_cents)"
-  },
-  {
-    "id": "v5-recovery-8",
-    "family": "recovery-8",
-    "role": "payments",
-    "report": "recovery",
-    "question": "For the unpaid-at-close cohort provide its invoice count and remaining cents as two figures. Use October 2026 through November 9 inclusive UTC. Use these output labels in order: invoice_count, remaining_cents.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-10T00:00:00Z"
-    },
-    "target": "COUNT(*) AS invoice_count, SUM(remaining_cents) AS remaining_cents"
-  },
-  {
-    "id": "holdout-07-07",
-    "family": "H01",
-    "role": "product",
-    "report": "activation",
-    "question": "Compare median time to production among activated accounts by signup week. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-07-01T00:00:00Z",
-      "stop": "2026-08-01T00:00:00Z",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-07-08",
-    "family": "H01",
-    "role": "product",
-    "report": "activation",
-    "question": "Compare median time to production among activated accounts by signup week. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-07-09",
-    "family": "H01",
-    "role": "product",
-    "report": "activation",
-    "question": "Compare median time to production among activated accounts by signup week. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-09-01T00:00:00Z",
-      "stop": "2026-10-01T00:00:00Z",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-07-10",
-    "family": "H01",
-    "role": "product",
-    "report": "activation",
-    "question": "Compare median time to production among activated accounts by signup week. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-08-07",
-    "family": "H02",
-    "role": "finance",
-    "report": "overages",
-    "question": "Decompose the change in overage charges around a contract upgrade into price and quantity effects. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-07-01",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-08-08",
-    "family": "H02",
-    "role": "finance",
-    "report": "overages",
-    "question": "Decompose the change in overage charges around a contract upgrade into price and quantity effects. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-08-09",
-    "family": "H02",
-    "role": "finance",
-    "report": "overages",
-    "question": "Decompose the change in overage charges around a contract upgrade into price and quantity effects. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-09-01",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-08-10",
-    "family": "H02",
-    "role": "finance",
-    "report": "overages",
-    "question": "Decompose the change in overage charges around a contract upgrade into price and quantity effects. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-09-07",
-    "family": "H03",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Compare recovery rates after exactly one decline versus after three declines. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-07-01T00:00:00Z",
-      "close": "2026-08-01T00:00:00Z",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-09-08",
-    "family": "H03",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Compare recovery rates after exactly one decline versus after three declines. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-09-09",
-    "family": "H03",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Compare recovery rates after exactly one decline versus after three declines. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-09-01T00:00:00Z",
-      "close": "2026-10-01T00:00:00Z",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-09-10",
-    "family": "H03",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Compare recovery rates after exactly one decline versus after three declines. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-10-07",
-    "family": "H04",
-    "role": "finance",
-    "report": "overages",
-    "question": "Allocate a mixed base and arrears payment to its month. Should it go in the month it came in or the service month? I have not selected an attribution rule. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-07-01",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "clarify"
-  },
-  {
-    "id": "holdout-10-08",
-    "family": "H04",
-    "role": "finance",
-    "report": "overages",
-    "question": "Allocate a mixed base and arrears payment to its month. Should it go in the month it came in or the service month? I have not selected an attribution rule. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-08-01",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "clarify"
-  },
-  {
-    "id": "holdout-10-09",
-    "family": "H04",
-    "role": "finance",
-    "report": "overages",
-    "question": "Allocate a mixed base and arrears payment to its month. Should it go in the month it came in or the service month? I have not selected an attribution rule. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-09-01",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "clarify"
-  },
-  {
-    "id": "holdout-10-10",
-    "family": "H04",
-    "role": "finance",
-    "report": "overages",
-    "question": "Allocate a mixed base and arrears payment to its month. Should it go in the month it came in or the service month? I have not selected an attribution rule. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "month": "2026-10-01",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "clarify"
-  },
-  {
-    "id": "holdout-11-07",
-    "family": "H05",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give issuer-side processing duration for each failed payment. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-07-01T00:00:00Z",
-      "close": "2026-08-01T00:00:00Z",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-11-08",
-    "family": "H05",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give issuer-side processing duration for each failed payment. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "close": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-11-09",
-    "family": "H05",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give issuer-side processing duration for each failed payment. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-09-01T00:00:00Z",
-      "close": "2026-10-01T00:00:00Z",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-11-10",
-    "family": "H05",
-    "role": "payments",
-    "report": "recovery",
-    "question": "Give issuer-side processing duration for each failed payment. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "close": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-12-07",
-    "family": "H06",
-    "role": "product",
-    "report": "activation",
-    "question": "For each activated account show its overage invoice lines and individual collection attempts. Use the July 2026 reporting period, month-end close, and all information through August 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-07-01T00:00:00Z",
-      "stop": "2026-08-01T00:00:00Z",
-      "cutoff": "2026-08-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-12-08",
-    "family": "H06",
-    "role": "product",
-    "report": "activation",
-    "question": "For each activated account show its overage invoice lines and individual collection attempts. Use the August 2026 reporting period, month-end close, and all information through September 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-08-01T00:00:00Z",
-      "stop": "2026-09-01T00:00:00Z",
-      "cutoff": "2026-09-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-12-09",
-    "family": "H06",
-    "role": "product",
-    "report": "activation",
-    "question": "For each activated account show its overage invoice lines and individual collection attempts. Use the September 2026 reporting period, month-end close, and all information through October 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-09-01T00:00:00Z",
-      "stop": "2026-10-01T00:00:00Z",
-      "cutoff": "2026-10-08T00:00:00Z"
-    },
-    "target": "unsupported"
-  },
-  {
-    "id": "holdout-12-10",
-    "family": "H06",
-    "role": "product",
-    "report": "activation",
-    "question": "For each activated account show its overage invoice lines and individual collection attempts. Use the October 2026 reporting period, month-end close, and all information through November 07 UTC inclusive.",
-    "dates": {
-      "start": "2026-10-01T00:00:00Z",
-      "stop": "2026-11-01T00:00:00Z",
-      "cutoff": "2026-11-08T00:00:00Z"
-    },
-    "target": "unsupported"
+    "id": "cash-versus-spend", "role": "finance",
+    "question": "How much cash actually left our bank accounts for supplier payments in November 2026?",
+    "status": "unsupported", "rows": [], "required": true
   }
 ]

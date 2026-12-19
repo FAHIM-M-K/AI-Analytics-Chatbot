@@ -1,68 +1,123 @@
-import asyncio
-import time
-from functools import partial
-from . import telemetry
-from .cache import CacheEntry, REVISION, reserve_read
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
-from typing import Annotated
 from uuid import uuid4
 
+import httpx
 import jwt
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.security import OAuth2AuthorizationCodeBearer
 from fastapi.staticfiles import StaticFiles
 from jwt.exceptions import PyJWKClientConnectionError
+from pydantic import ValidationError
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
-from .contracts import (Activation, ActivationDates, ActivationResult, Overage, OverageDates,
-                        Question, Recovery, RecoveryDates, Report, CatalogEntry)
-from .model_settings import groq_model
-
-from .access import employee_connection
-from .evidence.context import PromptContext, prepare_context
+from . import admission, telemetry
+from .access import employee_connection, permissions
+from .contracts import CatalogEntry, Plan, Question
+from .evidence.context import read_catalog
+from .evidence.policy_document import DOCUMENTS
+from .gateway import InvalidModelReply, choose_action, groq_model, model_client
+from .glossary import BUSINESS_TERMS
 from .investigations import register_routes
 from .job_queue import ProviderBusy, ProviderRequestTooLarge, reserve_model_call
-from .reports import ARGUMENTS, CATALOG
-from .sql_draft import DraftResponse, DraftUnavailable, generate_draft
+from .evidence.policy import (
+    POLICIES_ROUTE,
+    PolicyUnavailable,
+    policy_pdf,
+    preview_clause,
+)
+from .query_execution import ClarificationNeeded, QueryDenied, execute
+from .reports import CATALOG
+from .workflow import plan_question
 
 logger = logging.getLogger("uvicorn.error")
 
 
-def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, pool_size=4, job_url=None):
+def audit_category(path):
+    if not path.startswith("/v1/"):
+        return None
+    section, _, action = path.removeprefix("/v1/").partition("/")
+    if section in ("investigations", "conversations"):
+        return "investigation"
+    if section == "policies" and action:
+        return "policy"
+    if section == "reports":
+        return (
+            action
+            if action in {"catalog", "query", "draft", "context"}
+            else ("unknown" if action else "catalog")
+        )
+    if section == "analysis" and action in {"draft", "context"}:
+        return action
+    return None
+
+
+def create_app(
+    report_url=None,
+    audit_url=None,
+    issuer=None,
+    key_client=None,
+    pool_size=4,
+    job_url=None,
+):
     telemetry.configure()
     issuer = issuer or os.environ["OIDC_ISSUER"]
     oidc = issuer + "/protocol/openid-connect"
     jwks_url = os.getenv("OIDC_JWKS_URL", oidc + "/certs")
     keys = key_client or jwt.PyJWKClient(jwks_url, timeout=3)
     oauth = OAuth2AuthorizationCodeBearer(authorizationUrl=oidc + "/auth", tokenUrl=oidc + "/token")
-    options = dict(pool_size=pool_size, max_overflow=0, pool_timeout=3, pool_pre_ping=True,
-                   connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000"})
+    options = dict(
+        pool_size=pool_size,
+        max_overflow=0,
+        pool_timeout=3,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 3, "options": "-c statement_timeout=5000"},
+    )
     db = create_engine(report_url or os.environ["REPORT_DATABASE_URL"], **options)
     audit = create_engine(audit_url or os.environ["AUDIT_DATABASE_URL"], **options)
     jobs = create_engine(job_url or os.environ["JOB_DATABASE_URL"], **options)
 
+    pools = {"report": db, "audit": audit, "jobs": jobs}
+
     @asynccontextmanager
     async def lifespan(app):
-        yield
-        db.dispose()
-        audit.dispose()
-        jobs.dispose()
+        try:
+            async with model_client() as client:
+                app.state.model_client = client
+                yield
+        finally:
+            for engine in pools.values():
+                engine.dispose()
 
-    app = FastAPI(title="Finlytics reports", version="1", lifespan=lifespan,
-                  swagger_ui_init_oauth={"clientId": "finlytics-docs", "usePkceWithAuthorizationCodeGrant": True})
+    app = FastAPI(
+        title="Finlytics reports",
+        version="1",
+        lifespan=lifespan,
+        swagger_ui_init_oauth={
+            "clientId": "finlytics-docs",
+            "usePkceWithAuthorizationCodeGrant": True,
+        },
+    )
 
     def identify(request: Request, token: str = Depends(oauth)):
         try:
             key = keys.get_signing_key_from_jwt(token).key
-            claims = jwt.decode(token, key, algorithms=["RS256"], audience="finlytics-api",
-                                issuer=issuer, options={"require": ["exp", "iss", "aud", "sub"]})
+            claims = jwt.decode(
+                token,
+                key,
+                algorithms=["RS256"],
+                audience="finlytics-api",
+                issuer=issuer,
+                options={"require": ["exp", "iss", "aud", "sub"]},
+            )
             if claims.get("typ") != "Bearer":
                 raise jwt.InvalidTokenError()
         except PyJWKClientConnectionError:
@@ -73,9 +128,19 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
         request.state.subject = claims["sub"]
         return {"issuer": issuer, "subject": claims["sub"]}
 
+    def known_document(document_id: str):
+        if document_id not in DOCUMENTS:
+            raise HTTPException(404, "Unknown policy")
+        return document_id
+
     register_routes(app, db, jobs, identify)
 
-    web_dist = Path(os.getenv("FINLYTICS_WEB_DIR", Path(__file__).resolve().parents[1] / "frontend" / "dist"))
+    web_dist = Path(
+        os.getenv(
+            "FINLYTICS_WEB_DIR",
+            Path(__file__).resolve().parents[1] / "frontend" / "dist",
+        )
+    )
     assets_dir = web_dist / "assets"
     if assets_dir.is_dir():
         app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
@@ -97,39 +162,61 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
 
     def write_audit(record):
         with audit.begin() as conn:
-            conn.execute(text("INSERT INTO app.report_access(request_id,issuer,subject,report_id,status) "
-                              "VALUES (:request_id,:issuer,:subject,:report_id,:status)"), record)
+            conn.execute(
+                text(
+                    "INSERT INTO app.report_access(request_id,issuer,subject,report_id,status) "
+                    "VALUES (:request_id,:issuer,:subject,:report_id,:status)"
+                ),
+                record,
+            )
 
     @app.exception_handler(SQLAlchemyError)
     async def db_error(request, exc):
         return JSONResponse({"detail": "Database unavailable"}, status_code=503)
+
+    @app.exception_handler(PolicyUnavailable)
+    async def policy_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=503)
 
     @app.middleware("http")
     async def record_request(request, call_next):
         rid = str(uuid4())
         request.state.request_id = rid
         started = time.monotonic()
-        with telemetry.tracer.start_as_current_span("http.request"):
+        with telemetry.span("http.request"):
             response = await call_next(request)
-        telemetry.latency.record(time.monotonic()-started, {"method":request.method})
-        for name, engine in (("report",db),("audit",audit),("jobs",jobs)):
-            telemetry.pool_use.set(engine.pool.checkedout()/engine.pool.size(), {"pool":name})
+        elapsed = time.monotonic() - started
+        telemetry.latency.record(elapsed, {"method": request.method})
         path = request.url.path
-        analysis_paths = {"/v1/analysis/context", "/v1/analysis/draft"}
-        investigation_path = path == "/v1/investigations" or path.startswith("/v1/investigations/")
-        if path == "/v1/reports" or path.startswith("/v1/reports/") or path in analysis_paths or investigation_path:
-            name = "catalog" if path == "/v1/reports" else path.split("/")[-1]
+        if request.method == "POST" and path == "/v1/investigations":
+            telemetry.submission_duration.record(elapsed, {"status": response.status_code})
+        for name, engine in pools.items():
+            telemetry.pool_use.set(engine.pool.checkedout() / engine.pool.size(), {"pool": name})
+        category = audit_category(path)
+        if category:
             subject = getattr(request.state, "subject", None)
-            record = dict(request_id=rid, issuer=issuer if subject else None, subject=subject,
-                          report_id="investigation" if investigation_path else
-                          name if name in ARGUMENTS or name == "catalog" or path in analysis_paths else "unknown", status=response.status_code)
+            record = dict(
+                request_id=rid,
+                issuer=issuer if subject else None,
+                subject=subject,
+                report_id=category,
+                status=response.status_code,
+            )
             try:
                 await run_in_threadpool(write_audit, record)
             except SQLAlchemyError:
                 logger.warning("Request audit unavailable for %s", rid)
                 if not getattr(request.state, "mutation_committed", False):
                     response = JSONResponse({"detail": "Audit unavailable"}, status_code=503)
-            logger.info(json.dumps(dict(request_id=rid, report_id=record["report_id"], status=response.status_code)))
+            logger.info(
+                json.dumps(
+                    dict(
+                        request_id=rid,
+                        report_id=category,
+                        status=response.status_code,
+                    )
+                )
+            )
         response.headers["X-Request-ID"] = rid
         if path == "/":
             response.headers["Content-Security-Policy"] = (
@@ -137,7 +224,7 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
                 f"base-uri 'none'; connect-src 'self' {issuer.rstrip('/')}/"
             )
             response.headers["Referrer-Policy"] = "no-referrer"
-        elif investigation_path:
+        elif category in ("investigation", "policy"):
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -147,82 +234,88 @@ def create_app(report_url=None, audit_url=None, issuer=None, key_client=None, po
 
     @app.get("/ready")
     def ready():
-        for engine in (db, audit, jobs):
+        for engine, statement in (
+            (db, "SELECT evidence_id FROM reporting.evidence LIMIT 0"),
+            (audit, "SELECT has_table_privilege('app.report_access', 'INSERT')"),
+            (jobs, "SELECT id FROM app.investigation LIMIT 0"),
+        ):
             with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
+                result = conn.execute(text(statement))
+                if engine is audit and not result.scalar():
+                    raise HTTPException(503, "Audit storage is unavailable")
         return {"ready": True}
 
-    @app.post("/v1/analysis/context", response_model=PromptContext)
+    @app.post("/v1/analysis/context")
     def question_context(body: Question, employee=Depends(identify)):
-        return prepare_context(db, employee, body.question)
+        admission.charge(employee)
+        catalog = read_catalog(db, employee)
+        if not catalog.scope:
+            raise HTTPException(403, "Missing analytics access")
+        return {"evidence": catalog.evidence}
 
-    @app.post("/v1/analysis/draft", response_model=DraftResponse)
-    async def question_draft(body: Question, employee=Depends(identify)):
-        try:
-            async with asyncio.timeout(20):
-                context = await run_in_threadpool(prepare_context, db, employee, body.question)
-                proposal = await generate_draft(context, partial(reserve_model_call, jobs))
-        except ProviderBusy:
-            raise HTTPException(429, "Model budget exhausted", headers={"Retry-After": "60"}) from None
-        except ProviderRequestTooLarge:
-            raise HTTPException(422, "Question and context exceed the model budget") from None
-        except TimeoutError:
-            raise HTTPException(504, "Draft timed out") from None
-        except DraftUnavailable as error:
-            raise HTTPException(503, str(error)) from None
-        return DraftResponse(
-            proposal=proposal,
-            prompt_version=context.prompt_version,
-            catalog_revision=context.evidence[0].catalog_revision if context.evidence else None,
-            supplied_evidence_ids=[record.evidence_id for record in context.evidence],
+    @app.get(POLICIES_ROUTE + "/{document_id}")
+    def download_policy(document_id=Depends(known_document), employee=Depends(identify)):
+        with employee_connection(db, employee) as conn:
+            pdf = policy_pdf(conn, document_id)
+        return Response(
+            pdf,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{DOCUMENTS[document_id].filename}"'},
         )
 
+    @app.get(POLICIES_ROUTE + "/{document_id}/clauses/{topic}")
+    def policy_clause(topic: str, document_id=Depends(known_document), employee=Depends(identify)):
+        clause = preview_clause(db, employee, topic, document_id=document_id)
+        if not clause:
+            raise HTTPException(403, "Policy clause unavailable")
+        return clause
+
+    @app.get("/v1/glossary")
+    def business_glossary(employee=Depends(identify)):
+        _, _, scope = permissions(db, employee)
+        if not scope:
+            raise HTTPException(403, "Missing analytics access")
+        return [
+            {"id": key, "term": title, "definition": definition}
+            for key, (title, definition) in BUSINESS_TERMS.items()
+        ]
+
+    @app.post("/v1/analysis/draft")
+    async def question_draft(body: Question, employee=Depends(identify)):
+        await run_in_threadpool(admission.charge, employee)
+        catalog = await run_in_threadpool(read_catalog, db, employee)
+        if not catalog.scope or not catalog.evidence:
+            raise HTTPException(403, "Missing analytics access")
+        try:
+            planner = partial(
+                choose_action,
+                reserve=partial(reserve_model_call, jobs),
+                client=app.state.model_client,
+            )
+            plan = await plan_question(planner, catalog, body.question)
+            if plan.kind != "query":
+                return {"status": plan.kind}
+            return await run_in_threadpool(execute, db, employee, plan, catalog.scope, preview=True)
+        except ProviderBusy:
+            raise HTTPException(429, "Model budget exhausted", headers={"Retry-After": "60"}) from None
+        except ClarificationNeeded as error:
+            return {"status": "clarify", "message": str(error)}
+        except (ProviderRequestTooLarge, QueryDenied) as error:
+            raise HTTPException(422, str(error)) from None
+        except (httpx.HTTPError, InvalidModelReply, ValidationError):
+            raise HTTPException(503, "Model unavailable") from None
+
     @app.get("/v1/reports", response_model=list[CatalogEntry])
-    def list_reports(principal=Depends(identify)):
-        with employee_connection(db, principal) as conn:
-            # PostgreSQL filters these rows using the current employee's department.
-            return conn.execute(text(
-                "SELECT report_id, title FROM reporting.report_catalog ORDER BY report_id"
-            )).mappings().all()
+    def list_reports(employee=Depends(identify)):
+        _, reports, _ = permissions(db, employee)
+        return [CatalogEntry(report_id=metric, title=CATALOG[metric][0]) for metric in reports]
 
-    def fetch(name, dates, principal, request):
-        with employee_connection(db, principal) as conn:
-            allowed = conn.scalar(text(
-                "SELECT EXISTS (SELECT FROM reporting.report_catalog WHERE report_id = :name)"
-            ), {"name": name})
-            if not allowed:
-                raise HTTPException(403, "Report access denied")
-            parameters = ", ".join(f":{field}" for field in ARGUMENTS[name])
-            query = text(f"SELECT * FROM reporting.{name}({parameters})")
-            revision = tuple(conn.execute(text(REVISION)).one())
-            entry = CacheEntry("report", revision, CATALOG["version"], CATALOG["dataset"],
-                               principal, conn.scalar(text("SELECT reporting.employee_team()")), name, dates.model_dump())
-            rows = entry.read()
-            if rows is None:
-                try:
-                    reserve_read(conn)
-                    with telemetry.tracer.start_as_current_span("sql.report"):
-                        rows = [dict(row) for row in conn.execute(query, dates.model_dump()).mappings()]
-                    entry.save(rows)
-                finally:
-                    entry.release()
-        if name == "activation":
-            for row in rows:
-                row["activation_percent"] = round(Activation(**row).raw_percent, 2)
-        return dict(report_id=name, rows=rows, cutoff=dates.cutoff, metric_version=CATALOG["version"],
-                    dataset_revision=CATALOG["dataset"], units=CATALOG["metrics"][name]["units"],
-                    request_id=request.state.request_id)
-
-    @app.get("/v1/reports/recovery", response_model=Report[Recovery])
-    def recovery(request: Request, dates: Annotated[RecoveryDates, Query()], principal=Depends(identify)):
-        return fetch("recovery", dates, principal, request)
-
-    @app.get("/v1/reports/overages", response_model=Report[Overage])
-    def overages(request: Request, dates: Annotated[OverageDates, Query()], principal=Depends(identify)):
-        return fetch("overages", dates, principal, request)
-
-    @app.get("/v1/reports/activation", response_model=Report[ActivationResult])
-    def activation(request: Request, dates: Annotated[ActivationDates, Query()], principal=Depends(identify)):
-        return fetch("activation", dates, principal, request)
+    @app.post("/v1/reports/query")
+    def query(body: Plan, employee=Depends(identify)):
+        admission.charge(employee)
+        try:
+            return execute(db, employee, body)
+        except QueryDenied as error:
+            raise HTTPException(422, str(error)) from None
 
     return app

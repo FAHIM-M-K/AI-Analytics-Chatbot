@@ -1,4 +1,5 @@
 """Encode both catalog text and employee questions with the same CPU model."""
+
 from functools import lru_cache
 from threading import Lock
 

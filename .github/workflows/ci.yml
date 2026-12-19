@@ -1,0 +1,93 @@
+name: Finlytics checks
+on:
+  pull_request:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: github.event_name != 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-timeout 3s --health-retries 10
+      admission:
+        image: redis:7-alpine
+        ports: ["6380:6379"]
+        options: --health-cmd "redis-cli ping" --health-interval 3s --health-timeout 3s --health-retries 10
+      db:
+        image: pgvector/pgvector:0.8.7-pg16-trixie
+        env:
+          POSTGRES_DB: finlytics_test
+          POSTGRES_PASSWORD: ci_only
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 3s --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:ci_only@localhost:5432/finlytics_test
+      REDIS_URL: redis://localhost:6379/0
+      ADMISSION_REDIS_URL: redis://localhost:6380/0
+      ADMISSION_BURST: "100"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: python -m pip install --index-url https://download.pytorch.org/whl/cpu 'torch>=2.4,<3'
+      - run: python -m pip install -r requirements-dev.txt 'ruff>=0.11,<1' 'pyright>=1.1.400,<2'
+      - run: python -m ruff check --select E9,F63,F7,F82 deployment evaluation finlytics migrations scripts tests
+      - run: python -m pyright --pythonpath "$(command -v python)" finlytics/contracts.py deployment/setup.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: frontend
+      - run: python -m pytest -q tests
+  image:
+    runs-on: ubuntu-latest
+    env:
+      FINLYTICS_IMAGE: finlytics:${{ github.sha }}
+      COMPOSE_PROJECT_NAME: finlytics
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: ${{ env.FINLYTICS_IMAGE }}
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: docker run --rm --network none "$FINLYTICS_IMAGE" python -c "from finlytics.api import create_app; from finlytics.evidence.policy_document import DOCUMENTS; from finlytics.evidence.policy import prepare_policy_index; assert len(DOCUMENTS) == 3; assert all(prepare_policy_index(key) for key in DOCUMENTS)"
+      - run: docker run --rm --network none -e FINLYTICS_METRICS_PORT=9464 "$FINLYTICS_IMAGE" python -c "from urllib.request import urlopen; from finlytics import telemetry as t; t.configure(); t.submission_duration.record(0.05); t.worker_heartbeat.set(1); t.completions.add(1); output=urlopen('http://127.0.0.1:9464/metrics', timeout=5).read(); assert all(name in output for name in (b'finlytics_submission_duration_seconds_bucket', b'finlytics_worker_heartbeat_seconds', b'finlytics_worker_completions_total'))"
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        with:
+          python-version: '3.12'
+      - name: Verify tagged or manual release
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+        run: |
+          python -m pip install -r requirements-release.txt
+          python -m playwright install --with-deps chromium
+          python -m deployment.stack
+          docker compose --env-file .local/release.env -f compose.yaml -f compose.test.yaml up -d --wait --no-build
+          python -m deployment.smoke --restart-project "$COMPOSE_PROJECT_NAME"
+          python -m deployment.recovery
+          test -n "$GROQ_API_KEY" || { echo 'Set the Groq secret to run live verification.'; exit 1; }
+          docker compose --env-file .local/release.env up -d --wait --no-build --remove-orphans
+          python -m deployment.smoke --mode live
+          python -m evaluation.run
+      - if: failure() && (github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+        run: docker compose --env-file .local/release.env ps -a

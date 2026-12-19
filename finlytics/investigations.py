@@ -1,89 +1,96 @@
 import asyncio
 import json
 import time
-from starlette.concurrency import run_in_threadpool
-from fastapi.responses import StreamingResponse
-from .telemetry import carrier, tracer
-from .job_queue import admit
+from datetime import datetime
 from uuid import UUID, uuid4
 
 from fastapi import Depends, Header, HTTPException, Request, Response
-from sqlalchemy import text
-
-from .access import employee_connection
-from .contracts import Question
-
-
+from fastapi.responses import StreamingResponse
 from pydantic import AwareDatetime
-from datetime import datetime
+from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
+
+from .access import check_scope, permissions
+from .contracts import Question
+from .job_queue import TERMINAL_STATES, enqueue, owned_job, record_mutation
+from .telemetry import carrier, tracer
 
 
 class InvestigationRequest(Question):
     parent_id: UUID | None = None
+    thread_id: UUID | None = None
     refresh_cutoff: AwareDatetime | None = None
-
-
-def permissions(db, employee):
-    with employee_connection(db, employee) as conn:
-        team = conn.scalar(text("SELECT reporting.employee_team()"))
-        reports = list(
-            conn.scalars(
-                text(
-                    "SELECT report_id FROM reporting.report_catalog ORDER BY report_id"
-                )
-            )
-        )
-    return team, reports
-
-
-def check_scope(job, scope):
-    team, reports = scope
-    if team != job["department"] or not set(job["required_reports"]).issubset(reports):
-        raise HTTPException(403, "Access to this investigation has changed")
-
-
-def owned_job(conn, employee, job_id):
-    row = (
-        conn.execute(
-            text("""
-        SELECT * FROM app.investigation WHERE id=:id AND issuer=:issuer AND subject=:subject
-    """),
-            {**employee, "id": job_id},
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if row is None:
-        raise HTTPException(404, "Investigation not found")
-    return row
 
 
 class ClarificationReply(Question):
     prompt_version: int
 
 
-def record_mutation(conn, job_id, team, outcome):
-    conn.execute(text("""
-        INSERT INTO app.investigation_audit (investigation_id, department, outcome)
-        VALUES (:id, :team, :outcome)
-    """), {"id": job_id, "team": team, "outcome": outcome})
+# Filter by the current employee and effective report permissions.
+VISIBLE_JOBS = """issuer=:issuer AND subject=:subject AND department=:team
+    AND access_scope=:access_scope AND required_reports <@ CAST(:reports AS text[])"""
+
+
+JOB_DETAIL = """id, question, state, answer, parent_id, clarifications,
+    event_number AS prompt_version, created_at"""
+
+
+def scoped_parameters(employee, scope):
+    team, reports, access_scope = scope
+    return {**employee, "team": team, "reports": reports, "access_scope": access_scope}
 
 
 def register_routes(app, db, store, identify):
+    def list_visible(employee, statement, **parameters):
+        params = scoped_parameters(employee, permissions(db, employee))
+        with store.connect() as conn:
+            rows = conn.execute(text(statement), params | parameters).mappings()
+            return [dict(row) for row in rows]
+
+    def require_visible_job(conn, employee, job_id):
+        job = owned_job(conn, employee, job_id)
+        check_scope(job, permissions(db, employee))
+        return job
+
+    @app.get("/v1/conversations")
+    def list_conversations(employee=Depends(identify)):
+        return list_visible(
+            employee,
+            f"""
+            SELECT thread_id AS id,
+                (array_agg(question ORDER BY created_at, id))[1] AS title,
+                (array_agg(state ORDER BY created_at DESC, id DESC))[1] AS state,
+                (array_agg(id ORDER BY created_at DESC, id DESC))[1] AS latest_id,
+                max(created_at) AS created_at
+            FROM app.investigation WHERE {VISIBLE_JOBS}
+            GROUP BY thread_id ORDER BY max(created_at) DESC, thread_id DESC LIMIT 30
+        """,
+        )
+
+    @app.get("/v1/conversations/{thread_id}")
+    def get_conversation(thread_id: UUID, employee=Depends(identify)):
+        rows = list_visible(
+            employee,
+            f"""
+            SELECT thread_id, {JOB_DETAIL}
+            FROM app.investigation WHERE {VISIBLE_JOBS} AND thread_id=:thread_id
+            ORDER BY created_at, id
+        """,
+            thread_id=thread_id,
+        )
+        if not rows:
+            raise HTTPException(404, "Conversation not found")
+        return rows
+
     @app.get("/v1/investigations")
     def history(employee=Depends(identify)):
-        team, reports = permissions(db, employee)
-        with store.connect() as conn:
-            rows = conn.execute(
-                text("""
-                    SELECT id, question, state, created_at FROM app.investigation
-                    WHERE issuer=:issuer AND subject=:subject AND department=:team
-                        AND required_reports <@ CAST(:reports AS text[])
-                    ORDER BY created_at DESC, id DESC LIMIT 30
-                """),
-                {**employee, "team": team, "reports": reports},
-            ).mappings()
-            return [dict(row) for row in rows]
+        return list_visible(
+            employee,
+            f"""
+            SELECT id, question, state, created_at FROM app.investigation
+            WHERE {VISIBLE_JOBS} ORDER BY created_at DESC, id DESC LIMIT 30
+        """,
+        )
 
     @app.post("/v1/investigations", status_code=202)
     def submit(
@@ -98,108 +105,108 @@ def register_routes(app, db, store, identify):
             raise HTTPException(403, "No reports available")
         if body.refresh_cutoff and not body.parent_id:
             raise HTTPException(422, "A refresh needs a prior investigation")
+        job_id = uuid4()
         values = {
-            **employee,
-            "id": uuid4(),
+            **scoped_parameters(employee, scope),
+            "id": job_id,
+            "thread_id": job_id,
             "key": idempotency_key,
             "traceparent": carrier(),
             "cutoff": body.refresh_cutoff,
             "question": body.question,
             "parent": body.parent_id,
-            "team": scope[0],
-            "reports": scope[1],
         }
         with store.begin() as conn:
-            admit(conn, employee, idempotency_key)
             if body.parent_id:
                 parent = owned_job(conn, employee, body.parent_id)
                 check_scope(parent, scope)
+                values["thread_id"] = parent["thread_id"]
                 if body.refresh_cutoff:
                     answer = parent["answer"] or {}
-                    if answer.get(
-                        "status"
-                    ) != "answered" or body.refresh_cutoff <= datetime.fromisoformat(
-                        answer["dates"]["cutoff"]
+                    if answer.get("status") != "answered" or body.refresh_cutoff <= datetime.fromisoformat(
+                        answer.get("dates", {}).get("cutoff", "9999-12-31T00:00:00+00:00")
                     ):
                         raise HTTPException(
                             409,
                             "Refresh requires an answered report and a later cutoff",
                         )
-                if parent["state"] not in ("succeeded", "failed", "cancelled", "expired"):
+                if parent["state"] not in TERMINAL_STATES:
                     raise HTTPException(409, "Parent investigation must complete first")
-            conn.execute(
-                text("""
-                INSERT INTO app.investigation(id,issuer,subject,department,required_reports,
-                                              request_key,question,parent_id,traceparent,refresh_cutoff)
-                VALUES (:id,:issuer,:subject,:team,:reports,:key,:question,:parent,:traceparent,:cutoff)
-                ON CONFLICT (issuer,subject,request_key) DO NOTHING
-            """),
-                values,
-            )
+            elif body.thread_id:
+                existing_thread = conn.scalar(
+                    text(f"""
+                        SELECT 1 FROM app.investigation
+                        WHERE {VISIBLE_JOBS} AND thread_id=:thread_id
+                        LIMIT 1
+                    """),
+                    {**values, "thread_id": body.thread_id},
+                )
+                if not existing_thread:
+                    raise HTTPException(404, "Conversation not found")
+                values["thread_id"] = body.thread_id
             job = (
                 conn.execute(
                     text("""
-                SELECT * FROM app.investigation
-                WHERE issuer=:issuer AND subject=:subject AND request_key=:key
+                INSERT INTO app.investigation(id,thread_id,issuer,subject,department,required_reports,
+                     request_key,question,parent_id,traceparent,refresh_cutoff,access_scope)
+                VALUES (:id,:thread_id,:issuer,:subject,:team,:reports,:key,:question,:parent,:traceparent,:cutoff,:access_scope)
+                ON CONFLICT (issuer,subject,request_key) DO NOTHING RETURNING *
             """),
                     values,
                 )
                 .mappings()
-                .one()
+                .one_or_none()
             )
+            if job is None:
+                job = (
+                    conn.execute(
+                        text("""
+                    SELECT * FROM app.investigation
+                    WHERE issuer=:issuer AND subject=:subject AND request_key=:key
+                """),
+                        values,
+                    )
+                    .mappings()
+                    .one()
+                )
             check_scope(job, scope)
             if (job["question"], job["parent_id"], job["refresh_cutoff"]) != (
                 body.question,
                 body.parent_id,
                 body.refresh_cutoff,
-            ):
-                raise HTTPException(
-                    409, "Key already used for a different investigation"
-                )
+            ) or (body.thread_id is not None and job["thread_id"] != body.thread_id):
+                raise HTTPException(409, "Key already used for a different investigation")
             if job["id"] == values["id"]:
-                record_mutation(conn, job["id"], scope[0], "accepted")
+                enqueue(conn, employee, job, "accepted")
         request.state.mutation_committed = True
         location = request.url_for("investigation_status", job_id=str(job["id"])).path
-        tracer.start_span(
-            "investigation.accepted", attributes={"investigation.id": str(job["id"])}
-        ).end()
+        tracer.start_span("investigation.accepted", attributes={"investigation.id": str(job["id"])}).end()
         response.headers["Location"] = location
-        return {"id": job["id"], "status_url": location}
+        return {"id": job["id"], "thread_id": job["thread_id"], "status_url": location}
 
     @app.get("/v1/investigations/{job_id}")
     def investigation_status(job_id: UUID, employee=Depends(identify)):
         with store.connect() as conn:
-            job = owned_job(conn, employee, job_id)
-        check_scope(job, permissions(db, employee))
+            job = require_visible_job(conn, employee, job_id)
         return {
-            "id": job_id,
-            "state": job["state"],
-            "answer": job["answer"],
-            "question": job["question"],
-            "created_at": job["created_at"],
-            "parent_id": job["parent_id"],
-            "clarifications": job["clarifications"],
-            "prompt_version": job["event_number"],
-        }
+            key: job[key]
+            for key in ("id", "state", "answer", "question", "created_at", "parent_id", "clarifications")
+        } | {"prompt_version": job["event_number"]}
 
     @app.post("/v1/investigations/{job_id}/cancel")
     def cancel(job_id: UUID, request: Request, employee=Depends(identify)):
         with store.begin() as conn:
-            job = owned_job(conn, employee, job_id)
-            check_scope(job, permissions(db, employee))
+            job = require_visible_job(conn, employee, job_id)
             updated = conn.scalar(
                 text("""
                 UPDATE app.investigation SET state='cancelled',lease_id=NULL,
-                    lease_until=NULL,answer=NULL,checkpoint=NULL
+                    lease_until=NULL,answer=NULL
                 WHERE id=:id AND state IN ('queued','running','awaiting_clarification')
                 RETURNING state
             """),
                 {"id": job_id},
             )
-            if (
-                updated is None
-                and owned_job(conn, employee, job_id)["state"] != "cancelled"
-            ):
+            if updated is None and owned_job(conn, employee, job_id)["state"] != "cancelled":
                 raise HTTPException(409, "Investigation already finished")
             if updated is not None:
                 record_mutation(conn, job_id, job["department"], "cancelled")
@@ -207,11 +214,15 @@ def register_routes(app, db, store, identify):
         return {"id": job_id, "state": "cancelled"}
 
     @app.post("/v1/investigations/{job_id}/clarify", status_code=202)
-    def clarify(job_id: UUID, body: ClarificationReply, request: Request, employee=Depends(identify)):
+    def clarify(
+        job_id: UUID,
+        body: ClarificationReply,
+        request: Request,
+        employee=Depends(identify),
+    ):
         with store.begin() as conn:
-            job = owned_job(conn, employee, job_id)
-            check_scope(job, permissions(db, employee))
-            admit(conn, employee)
+            job = require_visible_job(conn, employee, job_id)
+            exchange = {"prompt": (job["answer"] or {}).get("message"), "reply": body.question}
             updated = conn.scalar(
                 text("""
                 UPDATE app.investigation SET state='queued', attempts=0, answer=NULL,
@@ -222,17 +233,12 @@ def register_routes(app, db, store, identify):
                 {
                     "id": job_id,
                     "observed": body.prompt_version,
-                    "exchange": json.dumps(
-                        {
-                            "prompt": (job["answer"] or {}).get("message"),
-                            "reply": body.question,
-                        }
-                    ),
+                    "exchange": json.dumps(exchange),
                 },
             )
             if updated is None:
                 raise HTTPException(409, "Investigation cannot accept clarification")
-            record_mutation(conn, job_id, job["department"], "clarified")
+            enqueue(conn, employee, job, "clarified")
         request.state.mutation_committed = True
         return {"id": job_id, "state": updated}
 
@@ -245,8 +251,7 @@ def register_routes(app, db, store, identify):
     ):
         def read_events(after):
             with store.connect() as conn:
-                job = owned_job(conn, employee, job_id)
-                check_scope(job, permissions(db, employee))
+                job = require_visible_job(conn, employee, job_id)
                 return conn.execute(
                     text("""
                     SELECT number,stage FROM app.investigation_event
@@ -266,13 +271,7 @@ def register_routes(app, db, store, identify):
                 for number, stage in rows:
                     yield f"id: {number}\nevent: progress\ndata: {stage}\n\n"
                     after = number
-                if len(rows) < 32 and state in (
-                    "failed",
-                    "cancelled",
-                    "expired",
-                    "succeeded",
-                    "awaiting_clarification",
-                ):
+                if len(rows) < 32 and state in (*TERMINAL_STATES, "awaiting_clarification"):
                     return
                 idle += 1
                 if idle % 10 == 0:

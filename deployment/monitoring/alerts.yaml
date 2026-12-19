@@ -1,0 +1,18 @@
+groups:
+  - name: finlytics
+    rules:
+      - alert: FinlyticsWorkerHeartbeatMissing
+        expr: absent(up{job="worker"}) or up{job="worker"} == 0 or (time() - finlytics_worker_heartbeat_seconds > 30)
+        for: 30s
+        annotations:
+          summary: A Finlytics worker stopped reporting its heartbeat.
+      - alert: FinlyticsQueueApproachingDeadline
+        expr: max(finlytics_queue_oldest_seconds) > 1500
+        for: 30s
+        annotations:
+          summary: A queued investigation is within five minutes of its deadline.
+      - alert: FinlyticsInvestigationsFailing
+        expr: sum(increase(finlytics_worker_completions_total{state="failed"}[5m])) >= 3
+        for: 1m
+        annotations:
+          summary: At least three Finlytics investigations failed in five minutes.

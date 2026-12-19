@@ -7,18 +7,18 @@ import time
 from datetime import datetime, timezone
 from functools import lru_cache
 from uuid import uuid4
+from contextlib import suppress
 
 from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
-from opentelemetry import metrics, trace
 from redis import Redis
 from redis.exceptions import RedisError
 from redis.retry import Retry
 from redis.backoff import NoBackoff
 from sqlalchemy import text
 
-tracer = trace.get_tracer(__name__)
-lookups = metrics.get_meter(__name__).create_counter("finlytics.cache.lookups")
+from .telemetry import cache_lookups, span
+
 REVISION = "SELECT namespace,revision FROM reporting.cache_revision"
 SLOT = "SELECT pg_try_advisory_xact_lock(610006, :slot)"
 SLOTS = 4
@@ -40,24 +40,18 @@ class CacheEntry:
         encoded = json.dumps(
             jsonable_encoder(
                 parts,
-                custom_encoder={
-                    datetime: lambda date: date.astimezone(timezone.utc).isoformat()
-                },
+                custom_encoder={datetime: lambda date: date.astimezone(timezone.utc).isoformat()},
             ),
             sort_keys=True,
             separators=(",", ":"),
         ).encode()
-        self.key = (
-            "fin:department-policy-v1:"
-            + kind
-            + ":"
-            + hashlib.sha256(encoded).hexdigest()
-        )
+        self.key = f"fin:department-policy-v1:{kind}:{hashlib.sha256(encoded).hexdigest()}"
+        self.lock_key = self.key + ":lock"
         self.token = uuid4().hex
         self.locked = False
 
     def read(self):
-        with tracer.start_as_current_span("cache.lookup") as span:
+        with span("cache.lookup") as current:
             outcome = "unavailable"
             try:
                 deadline = time.monotonic() + 0.4
@@ -67,12 +61,18 @@ class CacheEntry:
                         outcome = "hit"
                         return json.loads(value)
                     self.locked = bool(
-                        client().eval("""
+                        client().eval(
+                            """
                             if redis.call('EXISTS',KEYS[1]) == 0 then
                                 return redis.call('SET',KEYS[2],ARGV[1],'NX','EX',5)
                             end
                             return false
-                        """,2,self.key,self.key+":lock",self.token)
+                        """,
+                            2,
+                            self.key,
+                            self.lock_key,
+                            self.token,
+                        )
                     )
                     if self.locked:
                         outcome = "miss"
@@ -87,46 +87,40 @@ class CacheEntry:
             except RedisError:
                 return None
             finally:
-                span.set_attribute("cache.outcome", outcome)
-                lookups.add(1, {"outcome": outcome})
+                current.set_attribute("cache.outcome", outcome)
+                cache_lookups.add(1, {"outcome": outcome})
 
     def release(self):
-        if self.locked:
-            try:
-                client().eval(
-                    "if redis.call('GET',KEYS[1]) == ARGV[1] then return redis.call('DEL',KEYS[1]) end",
-                    1, self.key + ":lock", self.token,
-                )
-            except RedisError:
-                pass
-            finally:
-                self.locked = False
+        self._complete()
 
     def save(self, value):
-        if self.locked:
-            try:
-                client().eval(
-                    """
-                    if redis.call('GET',KEYS[2]) == ARGV[1] then
+        self._complete(json.dumps(jsonable_encoder(value)))
+
+    def _complete(self, value=None):
+        if not self.locked:
+            return
+        # Save and unlock only if this reader still owns the lock.
+        with suppress(RedisError):
+            client().eval(
+                """
+                if redis.call('GET',KEYS[2]) == ARGV[1] then
+                    if ARGV[2] ~= '' then
                         redis.call('SET',KEYS[1],ARGV[2],'EX',300)
-                        redis.call('DEL',KEYS[2])
                     end
-                """,
-                    2,
-                    self.key,
-                    self.key + ":lock",
-                    self.token,
-                    json.dumps(jsonable_encoder(value)),
-                )
-                self.locked = False
-            except RedisError:
-                pass
+                    redis.call('DEL',KEYS[2])
+                end
+            """,
+                2,
+                self.key,
+                self.lock_key,
+                self.token,
+                value or "",
+            )
+            self.locked = False
 
 
 def reserve_read(connection):
     for slot in range(SLOTS):
         if connection.scalar(text(SLOT), {"slot": slot}):
             return
-    raise HTTPException(
-        503, "Report read capacity reached", headers={"Retry-After": "1"}
-    )
+    raise HTTPException(503, "Report read capacity reached", headers={"Retry-After": "1"})

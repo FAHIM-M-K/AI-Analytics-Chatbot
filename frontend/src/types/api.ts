@@ -25,16 +25,29 @@ export type InvestigationState =
   | "expired"
   | "cancelled";
 
-export interface InvestigationSummary {
+export interface ConversationSummary {
   id: string;
-  question: string;
+  title: string;
   state: InvestigationState;
+  latest_id: string;
   created_at: string;
+}
+
+export interface ConversationTurn extends InvestigationDetail {
+  thread_id: string;
 }
 
 export interface ClarificationExchange {
   prompt?: string | null;
   reply: string;
+}
+
+export interface EvidenceCitation {
+  id: string;
+  url: string;
+  clause: string;
+  page: number;
+  excerpt: string;
 }
 
 export interface InvestigationAnswer {
@@ -44,15 +57,10 @@ export interface InvestigationAnswer {
   report?: string;
   rows?: Record<string, string | number | null>[];
   sql?: string;
-  parameters?: unknown[];
   dates?: Record<string, string>;
-  cohort?: string[];
-  metric_version?: number;
-  dataset?: string;
   units?: string;
   evidence_ids?: string[];
-  catalog_revision?: string;
-  prompt_version?: string;
+  citations?: EvidenceCitation[];
 }
 
 export interface InvestigationDetail {
@@ -64,13 +72,4 @@ export interface InvestigationDetail {
   parent_id: string | null;
   prompt_version: number;
   clarifications: ClarificationExchange[];
-}
-
-export interface ThreadTurn {
-  id: string;
-  createdAt?: string;
-  question: string;
-  clarifications: ClarificationExchange[];
-  answer: InvestigationAnswer | null;
-  state: InvestigationState;
 }

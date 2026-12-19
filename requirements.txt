@@ -7,11 +7,12 @@ uvicorn>=0.32,<1
 PyJWT[crypto]>=2.10,<3
 python-dotenv>=1,<2
 sentence-transformers>=3,<6
+pypdf>=5,<8
 langgraph>=1,<2
 mcp>=1.12,<2
-sqlglot>=26,<31
 httpx[socks]>=0.27,<1
 
 redis>=5,<8
 opentelemetry-api>=1.30,<2
 opentelemetry-sdk>=1.30,<2
+opentelemetry-exporter-prometheus>=0.55b1,<1

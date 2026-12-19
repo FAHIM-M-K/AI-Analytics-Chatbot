@@ -1,8 +1,9 @@
 import type {
   AuthConfig,
   CatalogEntry,
+  ConversationSummary,
+  ConversationTurn,
   InvestigationDetail,
-  InvestigationSummary,
 } from "../types/api";
 import { startSignIn } from "./auth";
 
@@ -57,37 +58,34 @@ export async function apiFetch(
       typeof payload.detail === "string"
         ? payload.detail
         : `Request failed (${response.status})`;
-    throw new ApiError(detail, response.status);
+    const retryAfter = response.headers.get("Retry-After");
+    throw new ApiError(
+      response.status === 429 && retryAfter && /^\d+$/.test(retryAfter)
+        ? `${detail}. Try again in ${retryAfter} seconds.`
+        : detail,
+      response.status,
+    );
   }
 
   return response;
 }
 
-export async function fetchCatalog(
-  accessToken: string,
-  config: AuthConfig,
-): Promise<CatalogEntry[]> {
-  const res = await apiFetch("reports", accessToken, config);
-  return (await res.json()) as CatalogEntry[];
+async function getJson<T>(path: string, token: string, config: AuthConfig, signal?: AbortSignal): Promise<T> {
+  const response = await apiFetch(path, token, config, { signal });
+  return response.json();
 }
 
-export async function fetchHistory(
-  accessToken: string,
-  config: AuthConfig,
-): Promise<InvestigationSummary[]> {
-  const res = await apiFetch("investigations", accessToken, config);
-  return (await res.json()) as InvestigationSummary[];
-}
+export const fetchCatalog = (token: string, config: AuthConfig) =>
+  getJson<CatalogEntry[]>("reports", token, config);
 
-export async function fetchInvestigation(
-  id: string,
-  accessToken: string,
-  config: AuthConfig,
-  signal?: AbortSignal,
-): Promise<InvestigationDetail> {
-  const res = await apiFetch(`investigations/${id}`, accessToken, config, { signal });
-  return (await res.json()) as InvestigationDetail;
-}
+export const fetchConversations = (token: string, config: AuthConfig) =>
+  getJson<ConversationSummary[]>("conversations", token, config);
+
+export const fetchConversationTurns = (threadId: string, token: string, config: AuthConfig, signal?: AbortSignal) =>
+  getJson<ConversationTurn[]>(`conversations/${threadId}`, token, config, signal);
+
+export const fetchInvestigation = (id: string, token: string, config: AuthConfig, signal?: AbortSignal) =>
+  getJson<InvestigationDetail>(`investigations/${id}`, token, config, signal);
 
 export const STAGE_LABELS: Record<string, string> = {
   queued: "Waiting for a worker",
@@ -100,6 +98,7 @@ export const STAGE_LABELS: Record<string, string> = {
   retrieving: "Finding report definitions",
   context_retrieved: "Report definitions found",
   query_running: "Running the report",
+  checking_policy: "Checking the procedure",
 };
 
 export function formatStage(stage: string): string {
@@ -107,13 +106,13 @@ export function formatStage(stage: string): string {
 }
 
 export function groupHistoryByDate(
-  entries: InvestigationSummary[],
-): { label: string; items: InvestigationSummary[] }[] {
+  entries: ConversationSummary[],
+): { label: string; items: ConversationSummary[] }[] {
   const now = new Date();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const oneDay = 86_400_000;
 
-  const groups: Record<string, InvestigationSummary[]> = {
+  const groups: Record<string, ConversationSummary[]> = {
     Today: [],
     Yesterday: [],
     "Last 7 Days": [],
@@ -136,11 +135,4 @@ export function groupHistoryByDate(
   return Object.entries(groups)
     .filter(([, items]) => items.length > 0)
     .map(([label, items]) => ({ label, items }));
-}
-
-export function timeOfDayGreeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 12) return "Good Morning";
-  if (hour < 18) return "Good Afternoon";
-  return "Good Evening";
 }

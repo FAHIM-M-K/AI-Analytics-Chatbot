@@ -1,13 +1,14 @@
 import { useEffect, useRef } from "react";
 import { Loader2 } from "lucide-react";
-import type { ThreadTurn } from "../types/api";
+import type { EvidenceCitation, InvestigationDetail } from "../types/api";
 import { ResultCard } from "./ResultCard";
 
 interface ThreadViewProps {
-  turns: ThreadTurn[];
+  turns: InvestigationDetail[];
   createdAt?: string;
   statusText: string;
   onRefreshCutoff: (cutoffIso: string) => void;
+  onReadCitation: (url: string) => Promise<EvidenceCitation>;
 }
 
 function formatDateLabel(createdAt?: string): string {
@@ -25,7 +26,7 @@ function formatDateLabel(createdAt?: string): string {
 function UserBubble({ text }: { text: string }) {
   return (
     <article aria-label="You" className="flex flex-col items-end">
-      <div className="max-w-[85%] rounded-2xl rounded-tr-sm bg-zinc-100 px-4 py-2.5 text-sm leading-relaxed text-[#0d0c08] sm:max-w-[75%]">
+      <div className="max-w-[85%] rounded-2xl rounded-tr-sm border border-[#e3e8ee] bg-[#f7fafc] px-4 py-2.5 text-sm leading-relaxed text-[#0a2540] sm:max-w-[75%]">
         <p className="whitespace-pre-wrap">{text}</p>
       </div>
     </article>
@@ -35,7 +36,7 @@ function UserBubble({ text }: { text: string }) {
 function AssistantBlock({ children }: { children: React.ReactNode }) {
   return (
     <article aria-label="Finlytics reply" className="space-y-2">
-      <p className="text-xs font-semibold text-[#0d0c08]">Finlytics</p>
+      <p className="text-xs font-semibold text-[#0a2540]">Finlytics</p>
       <div className="min-w-0 space-y-2">{children}</div>
     </article>
   );
@@ -46,6 +47,7 @@ export function ThreadView({
   createdAt,
   statusText,
   onRefreshCutoff,
+  onReadCitation,
 }: ThreadViewProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
 
@@ -59,7 +61,7 @@ export function ThreadView({
   return (
     <div className="relative z-10 mx-auto w-full max-w-3xl space-y-6 px-4 pt-6 pb-8 sm:px-6">
       <div className="flex items-center justify-center">
-        <span className="rounded-full bg-zinc-100 px-3 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-zinc-500">
+        <span className="rounded-full border border-[#e3e8ee] bg-[#f7fafc] px-3 py-0.5 text-[10px] font-semibold uppercase tracking-widest text-[#697386]">
           {dateLabel}
         </span>
       </div>
@@ -70,7 +72,7 @@ export function ThreadView({
         const canRefresh =
           isLatest &&
           turn.state === "succeeded" &&
-          turn.answer?.status === "answered";
+          Boolean(turn.answer?.dates);
 
         return (
           <div key={turn.id} className="space-y-5">
@@ -80,7 +82,7 @@ export function ThreadView({
               <div key={cIdx} className="space-y-4">
                 {exchange.prompt && (
                   <AssistantBlock>
-                    <p className="text-sm leading-relaxed text-zinc-700">
+                    <p className="text-sm leading-relaxed text-[#425466]">
                       {exchange.prompt}
                     </p>
                   </AssistantBlock>
@@ -94,7 +96,7 @@ export function ThreadView({
                 {isLatest && statusText && !turn.answer && (
                   <p
                     role="status"
-                    className="inline-flex items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs font-medium text-zinc-700"
+                    className="inline-flex items-center gap-2 rounded-xl border border-[#e3e8ee] bg-white px-3 py-2 text-xs font-medium text-[#425466] shadow-2xs"
                   >
                     {active && (
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-[#08679f]" aria-hidden="true" />
@@ -107,6 +109,7 @@ export function ThreadView({
                     answer={turn.answer}
                     canRefresh={canRefresh}
                     onRefreshCutoff={onRefreshCutoff}
+                    onReadCitation={onReadCitation}
                   />
                 )}
               </AssistantBlock>

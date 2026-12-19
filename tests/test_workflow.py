@@ -1,137 +1,138 @@
 import asyncio
-from datetime import date
 import json
 
 import httpx
 import pytest
+from pydantic import ValidationError
 
-from finlytics import workflow
-from finlytics.workflow import Action, planned_query
-from finlytics.query_execution import QueryDenied, compile_draft
-
-
-def test_projection_keeps_dates_and_permissions_separate():
-    action = Action(
-        kind="sql",
-        report="overages",
-        dates={"month": "2026-07-01"},
-        through_date="2026-08-07",
-        calculation="custom_sql",
-        result_shape="overall",
-        projection="SUM(billed_cents) AS total",
-    )
-    query = planned_query(action, {"overages"})
-    assert query.projection == "SUM(billed_cents) AS total"
-    assert query.dates["cutoff"] == "2026-08-08T00:00:00Z"
-    for value in (
-        "SUM(unknown_column)",
-        "COUNT(*) FROM reporting.overages",
-        "COUNT(*) LIMIT 1",
-    ):
-        with pytest.raises(QueryDenied):
-            planned_query(action.model_copy(update={"projection": value}), {"overages"})
-    with pytest.raises(QueryDenied):
-        planned_query(action, {"activation"})
-    with pytest.raises(ValueError, match="requested number"):
-        planned_query(action.model_copy(update={"expected_columns": 2}), {"overages"})
+from finlytics.contracts import Plan
+from finlytics.evidence.context import CatalogContext, MetricEvidence
+from finlytics.gateway import choose_action
+from finlytics.glossary import BUSINESS_TERMS
+from finlytics.query_execution import QueryDenied, compile_plan
+from finlytics.workflow import PROMPT, choose_report_plan, investigation_graph, requested_budget_category
 
 
-def test_explicit_cohort_and_cutoff_override_conflicting_structured_dates():
-    window = workflow.explicit_report_window(
-        "Count plan groups. Use December 2026 through January 9 inclusive UTC."
-    )
-    action = Action(
-        kind="sql",
-        report="activation",
-        calculation="custom_sql",
-        result_shape="overall",
-        projection="COUNT(*) AS plan_count",
-        dates={"start": "2026-12-01", "stop": "2027-01-10", "cutoff": "2027-01-11"},
-    )
-    result = planned_query(action, {"activation"}, window)
-    assert result.dates == {
-        "start": "2026-12-01T00:00:00Z",
-        "stop": "2027-01-01T00:00:00Z",
-        "cutoff": "2027-01-10T00:00:00Z",
+def test_examples_conform_to_the_planner_contract():
+    plans = [
+        Plan.model_validate_json(line.removeprefix("Plan: "))
+        for line in PROMPT.splitlines()
+        if line.startswith("Plan: ")
+    ]
+    assert {plan.kind for plan in plans} == {
+        "clarify", "query", "policy", "invoice_review", "definition", "unsupported",
     }
-    assert (
-        workflow.explicit_report_window(
-            "Compare December 2026 and January 2027 through January 9 UTC."
+    budget = next(plan for plan in plans if plan.metric == "budget_variance")
+    assert {item.field for item in budget.filters} == {"department", "category"}
+    assert budget.cutoff is None and not budget.group_by
+    assert any(plan.policy_document == "pipeline-review" for plan in plans)
+    assert any(plan.invoice_ref and plan.policy_vendor for plan in plans)
+    assert any(plan.term in BUSINESS_TERMS for plan in plans)
+    assert any(plan.selection == "inherit" for plan in plans)
+
+
+def test_plan_rejects_invalid_dates_and_unavailable_fields():
+    data = {
+        "kind": "query",
+        "metric": "posted_spend",
+        "start": "2026-11-01",
+        "end": "2026-12-01",
+    }
+    with pytest.raises(ValidationError, match="inclusive month start"):
+        Plan.model_validate(data | {"start": "2026-11-12"})
+    with pytest.raises(QueryDenied, match="unavailable for your role"):
+        compile_plan(None, Plan.model_validate(data), ["bookings"])
+    with pytest.raises(QueryDenied, match="fields are unavailable"):
+        plan = Plan.model_validate(data | {"group_by": ["customer"]})
+        compile_plan(None, plan, ["posted_spend"])
+
+
+def test_planner_corrects_a_provider_rejection_and_an_invalid_dimension():
+    plan = {
+        "kind": "query",
+        "metric": "bookings",
+        "start": "2026-08-01",
+        "end": "2026-09-01",
+    }
+
+    async def check(first_reply, feedback):
+        requests = []
+        replies = iter(
+            (
+                first_reply,
+                httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(plan)}}]}),
+            )
         )
-        is None
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            return next(replies)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+
+            async def planner(messages):
+                return await choose_action(messages, client=client)
+
+            corrected = await choose_report_plan(
+                planner,
+                [{"role": "user", "content": '{"question":"August bookings"}'}],
+                ["bookings"],
+            )
+        assert corrected == Plan.model_validate(plan)
+        assert len(requests) == 2 and feedback in requests[1]["messages"][-1]["content"]
+
+    asyncio.run(
+        check(
+            httpx.Response(400, json={"error": {"code": "json_validate_failed"}}),
+            "schema",
+        )
+    )
+    invalid = json.dumps({**plan, "filters": [{"field": "month", "value": "2026-08-01"}]})
+    asyncio.run(
+        check(
+            httpx.Response(200, json={"choices": [{"message": {"content": invalid}}]}),
+            "month",
+        )
     )
 
 
-def test_model_fallback_and_throttling(monkeypatch):
-    requests = []
-    message = {"content": '{"kind":"clarify","message":"Which month?"}'}
-    responses = iter([
-        httpx.Response(400, json={"error": {"code": "tool_use_failed"}}),
-        httpx.Response(200, json={"choices": [{"message": message}]}),
-        httpx.Response(429, headers={"Retry-After": "12"}),
-    ])
+def test_cash_payment_question_does_not_run_posted_spend(monkeypatch):
+    async def catalog(*_):
+        return CatalogContext(
+            evidence=[
+                MetricEvidence(
+                    id="posted_spend.definition",
+                    metric="posted_spend",
+                    title="Posted spend",
+                    definition="Posted supplier costs.",
+                    dimensions=("vendor",),
+                )
+            ],
+            scope="scope",
+            last_complete_month=None,
+            default_cutoff=None,
+        )
 
-    def respond(request):
-        requests.append(json.loads(request.content))
-        return next(responses)
+    async def planner(_):
+        pytest.fail("A cash payment question must not call the model")
 
-    client = httpx.AsyncClient
-    transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(transport=transport))
-    monkeypatch.setenv("GROQ_API_KEY", "stub")
-    reservations = []
-    action = asyncio.run(workflow.choose_action([], reserve=reservations.append))
-    assert action.kind == "clarify"
-    assert reservations == [request["messages"] for request in requests]
-    assert requests[0]["tools"]
-    assert requests[1]["response_format"]["type"] == "json_schema"
-    with pytest.raises(httpx.HTTPStatusError) as error:
-        asyncio.run(workflow.choose_action([]))
-    assert error.value.response.headers["Retry-After"] == "12"
-    assert len(requests) == 3
+    def unexpected_sql(*_, **__):
+        pytest.fail("A cash payment question must not run an expense report")
 
-
-def test_draft_does_not_call_provider_when_budget_is_full(monkeypatch):
-    from finlytics.evidence.context import PromptContext, build_prompt
-    from finlytics.evidence.retrieval import Evidence
-    from finlytics.job_queue import ProviderBusy
-    from finlytics.sql_draft import generate_draft
-
-    evidence = Evidence(evidence_id="overages.definition", content="Overage charges", catalog_revision="test")
-    context: PromptContext = build_prompt("Show overage charges", [evidence])
-
-    def reserve(messages):
-        assert messages == context.messages
-        raise ProviderBusy()
-
-    monkeypatch.setenv("GROQ_API_KEY", "stub")
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: pytest.fail("Provider accessed"))
-    with pytest.raises(ProviderBusy):
-        asyncio.run(generate_draft(context, reserve))
+    monkeypatch.setattr("finlytics.workflow.lookup_evidence", catalog)
+    monkeypatch.setattr("finlytics.workflow.execute", unexpected_sql)
+    job = {
+        "id": "job",
+        "question": "How much cash actually left our bank accounts for supplier payments?",
+        "access_scope": "scope",
+    }
+    state = asyncio.run(investigation_graph(None, {}, job, None, planner).ainvoke({}))
+    assert state["answer"]["status"] == "unsupported"
 
 
-@pytest.mark.parametrize("report", ["overages", "recovery", "activation"])
-def test_full_sql_matches_requested_month_and_cutoff(report):
-    window = (date(2026, 10, 1), date(2026, 11, 9))
-    period = "'2026-10-01'" if report == "overages" else "'2026-10-01T00:00:00Z', '2026-11-01T00:00:00Z'"
-    sql = f"SELECT * FROM reporting.{report}({period}, '2026-11-10T00:00:00Z')"
-    action = Action(kind="sql", sql=sql, result_shape=workflow.REPORT_SHAPE[report])
-    assert planned_query(action, {report}, window).report == report
-    for wrong_sql in (sql.replace("11-10", "11-09"), sql.replace("10-01", "09-01")):
-        with pytest.raises(ValueError, match="explicitly requested"):
-            planned_query(action.model_copy(update={"sql": wrong_sql}), {report}, window)
-
-
-@pytest.mark.parametrize(
-    "statement",
-    [
-        "DELETE FROM reporting.recovery",
-        "SELECT * FROM ingestion.invoice",
-        "SELECT * FROM reporting.recovery('2026-10-01','2026-11-01','2026-11-08')",
-        "SELECT * FROM reporting.overages('2026-10-01','2026-11-08'); SELECT 3",
-        "SELECT * FROM reporting.overages('2026-10-01','2026-11-08') JOIN ingestion.invoice ON true",
-    ],
-)
-def test_query_outside_finance_contract_is_denied(statement):
-    with pytest.raises(QueryDenied):
-        compile_draft(statement, {"overages"})
+def test_budget_category_requires_an_explicit_single_budget_scope():
+    assert requested_budget_category("How much of our Engineering hosting budget did we use?") == "Hosting"
+    assert requested_budget_category("Compare Hosting and Consulting budgets") is None
+    assert requested_budget_category("Show the Engineering budget excluding the hosting budget") is None
+    assert requested_budget_category("Show the Marketing department budget") is None
+    assert requested_budget_category("Show the Marketing budget") is None

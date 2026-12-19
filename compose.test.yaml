@@ -1,0 +1,24 @@
+# Use the controlled model for offline integration tests.
+services:
+  model-stub:
+    image: ${FINLYTICS_IMAGE:-finlytics:latest}
+    pull_policy: never
+    command: ["uvicorn", "deployment.model_stub:app", "--host", "0.0.0.0", "--port", "9000"]
+    environment:
+      MODEL_DELAY_SECONDS: ${MODEL_DELAY_SECONDS:-0.75}
+      MODEL_FAIL: ${MODEL_FAIL:-0}
+  api:
+    environment:
+      GROQ_API_KEY: controlled-test
+      INVESTIGATION_MODEL_URL: http://model-stub:9000/chat/completions
+      ADMISSION_BURST: "1000"
+      ADMISSION_PER_MINUTE: "1000"
+  worker:
+    environment:
+      GROQ_API_KEY: controlled-test
+      INVESTIGATION_MODEL_URL: http://model-stub:9000/chat/completions
+      MODEL_REQUESTS_PER_MINUTE: "3000"
+      MODEL_TOKENS_PER_MINUTE: "50000000"
+    depends_on:
+      model-stub:
+        condition: service_started

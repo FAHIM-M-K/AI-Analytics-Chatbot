@@ -1,3 +1,2 @@
 python-dotenv>=1,<2
 playwright>=1.50,<2
-locust>=2.32,<3
