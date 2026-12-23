@@ -3,14 +3,11 @@
 import argparse
 import asyncio
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from uuid import uuid4
 
-from playwright.async_api import Error as PlaywrightError
-
-from deployment.smoke import browser_session, demo_password, signed_in_page, wait_for_job
 from deployment.stack import BASE_URL
 
 CASES = json.loads(Path(__file__).with_name("cases.json").read_text(encoding="utf-8"))
@@ -45,6 +42,7 @@ def check_answer(case, job):
         "unsupported",
         "denied",
         "database_error",
+        "clarification_limit",
     }:
         reason = " ".join((answer.get("message") or "").split())[:180]
     assert job["state"] == state and answer.get("status") == expected, (
@@ -99,7 +97,9 @@ def check_answer(case, job):
     return answer
 
 
-async def run_question(page, origin, token, case, parent=None):
+async def run_question(page, origin, token, case, result, parent=None):
+    from deployment.smoke import wait_for_job
+
     headers = {"Authorization": "Bearer " + token, "Idempotency-Key": uuid4().hex}
     if "deny" in case:
         denied = await page.request.get(origin + case["deny"], headers=headers)
@@ -112,7 +112,13 @@ async def run_question(page, origin, token, case, parent=None):
     assert response.status == 202, f"submission HTTP {response.status}"
     submitted = await response.json()
     job = await wait_for_job(page, origin, submitted["status_url"], token, timeout=150)
+    if case.get("report") == "policy" and "citation" in case:
+        citations = (job.get("answer") or {}).get("citations") or []
+        result["first_citation"] = citations[0].get("id") if citations else None
+        result["policy_hit"] = result["first_citation"] == case["citation"]
     answer = check_answer(case, job)
+    if case.get("rows"):
+        result["matched_reports"] += 1
     if "citation" in case:
         citation = next(
             (item for item in answer.get("citations", []) if item["id"] == case["citation"]),
@@ -129,37 +135,77 @@ async def run_question(page, origin, token, case, parent=None):
     return submitted["id"]
 
 
+def scores(results):
+    policies = [r for r in results if "policy_hit" in r]
+    counts = {
+        "Task success": (sum(r["passed"] for r in results), len(results)),
+        "Report exact match": (sum(r["matched_reports"] for r in results),
+                               sum(r["expected_reports"] for r in results)),
+        "Policy citation Hit@1": (sum(r["policy_hit"] for r in policies), len(policies)),
+    }
+    return {
+        name: {"correct": n, "total": total, "percent": round(100 * n / total, 1)}
+        for name, (n, total) in counts.items() if total
+    }
+
+
 async def evaluate(origin, cases, minimum):
+    from deployment.smoke import browser_session, demo_password, signed_in_page
+
     password = demo_password()
-    passed = 0
+    results = []
+    output = Path(".local") / ("evaluation.json" if len(cases) > 1 else f"evaluation-{cases[0]['id']}.json")
+    output.parent.mkdir(exist_ok=True)
+    started = datetime.now(UTC).isoformat()
     required_failed = False
     async with browser_session() as browser:
         for case in cases:
             role = case["role"]
+            result = {
+                "id": case["id"], "passed": False, "matched_reports": 0,
+                "expected_reports": int(bool(case.get("rows"))) + int(bool(case.get("follow_up", {}).get("rows"))),
+            }
+            if case.get("report") == "policy" and "citation" in case:
+                result["policy_hit"] = False
             try:
                 async with signed_in_page(browser, origin, role, password) as (page, token):
-                    parent = await run_question(page, origin, token, case)
+                    parent = await run_question(page, origin, token, case, result)
                 if "follow_up" in case:
                     # A fresh access token also bounds the follow-up's polling lifetime.
                     async with signed_in_page(browser, origin, role, password) as (page, token):
-                        await run_question(page, origin, token, case["follow_up"], parent)
+                        await run_question(page, origin, token, case["follow_up"], result, parent)
             except AssertionError as error:
                 required_failed |= case.get("required", False) or str(error) == "restricted citation exposed"
-                print(f"FAIL {case['id']} - {error}")
+                result["error"] = str(error)
+                print(f"FAIL {case['id']} - {error}", flush=True)
             else:
-                passed += 1
-                print(f"PASS {case['id']}")
+                result["passed"] = True
+                print(f"PASS {case['id']}", flush=True)
+            results.append(result)
+            report = {"started_utc": started, "complete": len(results) == len(cases),
+                      "metrics": scores(results), "cases": results}
+            output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    passed = sum(r["passed"] for r in results)
     print(f"{passed}/{len(cases)} cases passed")
+    for name, metric in scores(results).items():
+        print(f"{name}: {metric['percent']:.1f}% ({metric['correct']}/{metric['total']})")
+    print(f"Results: {output}")
     return passed >= minimum and not required_failed
 
 
 if __name__ == "__main__":
+    from playwright.async_api import Error as PlaywrightError
+
+    if not __debug__:
+        raise SystemExit("Evaluation requires assertions. Run Python without -O.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", default=BASE_URL)
     parser.add_argument("--case", choices=[case["id"] for case in CASES])
     args = parser.parse_args()
     cases = CASES if args.case is None else [case for case in CASES if case["id"] == args.case]
     try:
-        raise SystemExit(0 if asyncio.run(evaluate(args.origin, cases, 1 if args.case else 11)) else 1)
+        raise SystemExit(0 if asyncio.run(evaluate(args.origin, cases, len(cases))) else 1)
     except PlaywrightError as error:
+        if "Executable doesn't exist" in str(error):
+            raise SystemExit("Run python -m playwright install chromium or set BROWSER_CHANNEL=msedge.") from None
         raise SystemExit(str(error).splitlines()[0]) from None

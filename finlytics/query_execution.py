@@ -99,6 +99,10 @@ def compile_plan(conn, plan, reports, cohort=None):
     }[plan.order]
     grouping = f" GROUP BY {selected} ORDER BY {order} LIMIT :limit" if groups else ""
     projection = f"{selected}, " if groups else ""
+    # Customer names are unique. Keep the ID alongside each ranked group so
+    # follow-ups refer only to the customers actually returned by the limit.
+    if "customer" in groups:
+        projection += "MIN(customer_id) AS _customer_id, "
     components = "".join(
         f", SUM(component_{column}) AS {label}"
         for column, label in zip(("one", "two"), COMPONENTS.get(plan.metric, ()))
@@ -134,8 +138,9 @@ def execute(engine, identity, plan, expected_scope=None, preview=False, *, cohor
                     for row in conn.execute(text(statement), values).mappings()
                     if row["amount"] is not None
                 ]
-            rows = [string_row(row) for row in records[: plan.limit]]
-            customer_ids = selected_customers(conn, plan, source, values, cohort)
+            visible = records[: plan.limit]
+            rows = [string_row(row) for row in visible]
+            customer_ids = selected_customers(conn, plan, source, values, cohort, visible)
             title, definition, _ = CATALOG[plan.metric]
             summary = summarize(plan, title, records)
             if plan.metric == "product_comparison" and compares_two_months(plan, records):
@@ -175,15 +180,18 @@ def execute(engine, identity, plan, expected_scope=None, preview=False, *, cohor
 
 
 def string_row(row):
-    return {key: str(value) if value is not None else None for key, value in row.items()}
+    return {
+        key: str(value) if value is not None else None
+        for key, value in row.items() if key != "_customer_id"
+    }
 
 
-def selected_customers(conn, plan, source, values, cohort):
+def selected_customers(conn, plan, source, values, cohort, visible):
+    if "customer" in plan.group_by:
+        return list(dict.fromkeys(row["_customer_id"] for row in visible))
     if plan.selection == "inherit":
         return cohort
-    if "customer" in CATALOG[plan.metric][2] and (
-        "customer" in plan.group_by or any(item.field == "customer" for item in plan.filters)
-    ):
+    if any(item.field == "customer" for item in plan.filters):
         ids = (
             conn.execute(
                 text(f"SELECT DISTINCT customer_id {source} ORDER BY customer_id LIMIT 1001"), values

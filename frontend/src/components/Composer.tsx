@@ -5,7 +5,7 @@ import type { CatalogEntry, InvestigationState } from "../types/api";
 const EXAMPLES: Record<string, { label: string; prompt: string }> = {
   posted_spend: {
     label: "November hosting spend by vendor",
-    prompt: "Show November 2026 spending by vendor for Engineering.",
+    prompt: "Show November 2026 hosting costs by vendor for Engineering.",
   },
   earned_revenue: {
     label: "November revenue by product",
@@ -54,7 +54,7 @@ export function Composer({
   const running = state === "queued" || state === "running";
   const clarification = state === "awaiting_clarification";
   const isFollowUp = variant === "dock" && state === "succeeded";
-  const showCancel = variant === "dock" && running;
+  const showCancel = variant === "dock" && (running || clarification);
 
   const [label, actionLabel, placeholder] = clarification
     ? ["Your clarification", "Send clarification", "Reply to Finlytics."]

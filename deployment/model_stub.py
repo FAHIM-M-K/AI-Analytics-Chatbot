@@ -11,6 +11,35 @@ from finlytics.glossary import BUSINESS_TERMS
 
 app = FastAPI()
 
+# Only return reports the offline demo can interpret unambiguously.
+REPORT_EXAMPLES = {
+    "show november 2026 hosting costs by vendor for engineering": ("posted_spend", 11, "vendor"),
+    "show earned revenue by product for november 2026": ("earned_revenue", 11, "product"),
+    "show october 2026 signed bookings by customer": ("bookings", 10, "customer"),
+    "what was total earned revenue in november 2026": ("earned_revenue", 11, None),
+    "what was total posted engineering vendor spend in november 2026": ("posted_spend", 11, None),
+}
+
+
+def report_plan(context, question):
+    example = REPORT_EXAMPLES.get(question.strip(" ?."))
+    if not example or example[0] not in {entry["metric"] for entry in context["metrics"]}:
+        return {"kind": "unsupported"}
+    metric, month, group = example
+    filters = []
+    if metric == "posted_spend":
+        filters.append({"field": "department", "value": "Engineering"})
+        if "hosting" in question:
+            filters.append({"field": "category", "value": "Hosting"})
+    return {
+        "kind": "query",
+        "metric": metric,
+        "start": f"2026-{month:02d}-01",
+        "end": f"2026-{month + 1:02d}-01",
+        "group_by": [group] if group else [],
+        "filters": filters,
+    }
+
 
 def policy_plan(context, question):
     if "travel policy" in question:
@@ -43,25 +72,5 @@ async def complete(body: dict):
     elif question.startswith("clarify this") and not context["clarifications"]:
         action = {"kind": "clarify"}
     else:
-        available = {entry["metric"] for entry in context["metrics"]}
-        metric = (
-            "bookings"
-            if "bookings" in question
-            else "earned_revenue"
-            if "revenue" in question
-            else "posted_spend"
-        )
-        if metric not in available:
-            action = {"kind": "unsupported"}
-        else:
-            action = {
-                "kind": "query",
-                "metric": metric,
-                "start": "2026-11-01",
-                "end": "2026-12-01",
-                "group_by": ["vendor"] if "by vendor" in question else [],
-                "filters": [{"field": "department", "value": "Engineering"}]
-                if metric == "posted_spend" and "engineering" in question
-                else [],
-            }
+        action = report_plan(context, question)
     return {"choices": [{"message": {"content": json.dumps(action)}}]}

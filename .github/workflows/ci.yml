@@ -52,6 +52,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: frontend
+      - run: python -m alembic upgrade head --sql > /dev/null
       - run: python -m pytest -q tests
   image:
     runs-on: ubuntu-latest
@@ -83,6 +84,7 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m deployment.stack
           docker compose --env-file .local/release.env -f compose.yaml -f compose.test.yaml up -d --wait --no-build
+          docker compose --env-file .local/release.env exec -T worker python -m evaluation.retrieval
           python -m deployment.smoke --restart-project "$COMPOSE_PROJECT_NAME"
           python -m deployment.recovery
           test -n "$GROQ_API_KEY" || { echo 'Set the Groq secret to run live verification.'; exit 1; }

@@ -17,4 +17,7 @@ reporting/policies/*.docx
 !deployment/
 !deployment/setup.py
 !deployment/model_stub.py
+!evaluation/
+!evaluation/retrieval.py
+!evaluation/retrieval_cases.json
 **/__pycache__

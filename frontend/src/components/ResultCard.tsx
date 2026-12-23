@@ -23,6 +23,7 @@ export function ResultCard({
   onReadCitation,
 }: ResultCardProps) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState(false);
   const [showRefresh, setShowRefresh] = useState(false);
   const [cutoffDate, setCutoffDate] = useState("");
   const [sourceText, setSourceText] = useState("");
@@ -45,7 +46,14 @@ export function ResultCard({
     if (!rows.length) return;
     const header = columns.join(",");
     const body = rows.map((row) => columns.map((column) => csvCell(row[column])).join(",")).join("\n");
-    await navigator.clipboard.writeText(`${header}\n${body}`);
+    setCopyError(false);
+    try {
+      await navigator.clipboard.writeText(`${header}\n${body}`);
+    } catch {
+      setCopyError(true);
+      setCopied(false);
+      return;
+    }
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
   };
@@ -102,6 +110,7 @@ export function ResultCard({
         </div>
       </div>
 
+      {copyError && <p role="alert">Clipboard unavailable. Select and copy the table manually.</p>}
       {showRefresh && onRefreshCutoff && (
         <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#e3e8ee] bg-[#f7fafc] p-3 text-xs">
           <label htmlFor="refresh-cutoff" className="font-medium text-[#0a2540]">

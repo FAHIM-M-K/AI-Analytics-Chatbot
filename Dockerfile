@@ -16,7 +16,8 @@ RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 
 COPY finlytics/evidence/embeddings.py finlytics/evidence/embeddings.py
 RUN python -c "from huggingface_hub import snapshot_download; from finlytics.evidence.embeddings import MODEL_NAME, MODEL_REVISION; snapshot_download(MODEL_NAME, revision=MODEL_REVISION, ignore_patterns=['*.onnx', '*.h5', '*.ot', '*.msgpack', '*.bin', 'onnx/*', 'openvino/*'])" \
     && mkdir /realm \
-    && chown 1000:1000 /realm
+    && chown -R 1000:1000 /realm /opt/finlytics/huggingface \
+    && chmod -R u+rwX /opt/finlytics/huggingface
 
 COPY finlytics/ finlytics/
 COPY --from=web-builder /web/dist/ frontend/dist/
@@ -25,6 +26,7 @@ COPY migrations/ migrations/
 COPY alembic.ini .
 COPY scripts/generate_data.py scripts/
 COPY deployment/ deployment/
+COPY evaluation/retrieval.py evaluation/retrieval_cases.json evaluation/
 
 ENV HF_HUB_OFFLINE=1
 USER 1000:1000

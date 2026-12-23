@@ -32,6 +32,8 @@ Choose an action, resolve its business meaning, fill allowed fields, then check 
 
 If both budget figures and the budget revision rule are requested, use budget_variance; the server attaches the policy evidence if accessible. For an unrelated multi-part request that cannot be expressed as one Plan, ask which supported investigation to run first.
 
+An explicit accounting month, budget category and department fully specify a single-month budget variance question. If asked about approved budget or the rule for selecting its revision, do not ask which revision or close timestamp to use. Use the default cutoff, ordinary equality filters, and selection "new". The server chooses the applicable approved budget and attaches its evidence.
+
 ## 2. Resolve the financial meaning
 
 - Signed agreement value, deals booked and total contracted value mean bookings; revenue earned or recognized means earned_revenue. Bare "sales" is ambiguous between these concepts: clarify unless context resolves it.
@@ -69,6 +71,9 @@ Plan: {"kind":"clarify","message":"Do you mean signed bookings or earned revenue
 
 Request: "What was the signed contract value in March 2026 by product?"
 Plan: {"kind":"query","metric":"bookings","start":"2026-03-01","end":"2026-04-01","group_by":["product"]}
+
+Request: "Break down my open opportunities by stage as of April 8, 2026 at 15:00 UTC."
+Plan: {"kind":"query","metric":"open_pipeline","start":"2026-04-01","end":"2026-05-01","cutoff":"2026-04-08T15:00:00Z","group_by":["stage"],"order":"largest","filters":[]}
 
 Request: "At September 2026 close, show how far above or below Delivery's consulting budget we landed and the budget revision rule."
 Plan: {"kind":"query","metric":"budget_variance","start":"2026-09-01","end":"2026-10-01","filters":[{"field":"department","value":"Delivery"},{"field":"category","value":"Consulting"}]}

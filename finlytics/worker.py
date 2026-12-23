@@ -134,6 +134,12 @@ async def process(store, db, job, client=None):
             backoff = random.uniform(1, 2 ** job["attempts"])
             if isinstance(error, httpx.HTTPStatusError):
                 backoff = max(backoff, retry_after(error.response))
+            logger.warning(
+                "Retrying investigation %s after %s (HTTP %s) in %.1fs",
+                job["id"], type(error).__name__,
+                error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
+                backoff,
+            )
             requeue(store, job, delay=backoff, reason="transient_error")
             return
         logger.warning(

@@ -12,7 +12,11 @@ down_revision = None
 def upgrade():
     directory = Path(__file__).parents[1] / "sql"
     for filename in ("schema.sql", "reporting.sql", "security.sql"):
-        op.get_bind().exec_driver_sql((directory / filename).read_text(encoding="utf-8"))
+        script = (directory / filename).read_text(encoding="utf-8")
+        if op.get_context().as_sql:
+            op.get_context().impl.static_output(script)
+        else:
+            op.get_bind().exec_driver_sql(script)
 
 
 def downgrade():

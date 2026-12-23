@@ -193,10 +193,11 @@ def answer_policy(engine, identity, plan, question, expected_scope):
             summary, clauses = TOPICS.get(plan.policy_topic, (document.title, ()))
             allowed_ids = [f"{version}.{clause}" for clause in clauses] or list(reviewed)
             section = SECTION_REFERENCE.search(question)
-            if section and not clauses:
+            if section:
                 key = f"{version}.{document.clauses.get(section[1])}"
                 if key not in reviewed:
                     raise PolicyUnavailable("The requested procedure clause is unavailable.")
+                summary = document.title
                 allowed_ids = [key]
             best = search(conn, question, vector, document.digest, allowed_ids)
             if best is None:

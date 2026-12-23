@@ -13,6 +13,29 @@ from finlytics.evidence.policy_document import (
 from finlytics.evidence.policy import approval_decision
 
 
+def test_requested_section_takes_priority_over_inferred_topic(monkeypatch):
+    from unittest.mock import MagicMock
+    from finlytics.evidence import policy
+
+    def search(conn, question, vector, digest, ids):
+        assert ids == [f"{VERSION}.independence"]
+        return {"evidence_id": ids[0]}
+
+    monkeypatch.setattr(policy, "employee_connection", MagicMock())
+    monkeypatch.setattr(policy, "require_scope", lambda *_: None)
+    monkeypatch.setattr(policy, "encode", lambda _: [[]])
+    monkeypatch.setattr(policy, "search", search)
+    key = f"{VERSION}.independence"
+    page = {**policy.document_clauses(policy.FINANCE_ID)[key],
+            "catalog_revision": VERSION, "effective_on": policy.EFFECTIVE_ON}
+    monkeypatch.setattr(policy, "load_clauses", lambda *_: {key: page})
+    plan = Plan(kind="policy", policy_topic="authority")
+    with pytest.raises(PolicyUnavailable):
+        policy.answer_policy(None, {}, plan, "Explain section 9.9", "finance")
+    result = policy.answer_policy(None, {}, plan, "Explain section 2.3", "finance")
+    assert result["evidence_ids"] == [key]
+
+
 @pytest.mark.parametrize(
     ("changes", "expected"),
     [

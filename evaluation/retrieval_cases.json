@@ -1,0 +1,44 @@
+{
+  "vendor-spend-close": [
+    ["Which reporting month gets work delivered in August but booked in September?", ["close"]],
+    ["Can the monthly expense report tell me whether the supplier has been paid?", ["spend"]],
+    ["Several versions of our spending plan were signed off. Which one should I compare with actuals?", ["budgets"]],
+    ["Should payroll be deducted when reporting revenue after product-specific vendor costs?", ["product-costs"]],
+    ["Can we lower the required approval level by spreading a bill across teams?", ["scope"]],
+    ["Who can sign off on a bill for $10,000.01?", ["authority"]],
+    ["May the person who ordered the work also authorize the invoice?", ["independence"]],
+    ["How does a void bill differ from one still waiting for a decision?", ["holds"]],
+    ["Which original record should I link a supplier credit note to?", ["credits"]],
+    ["Where do I send a billing dispute versus an omitted posting?", ["escalation"]],
+    ["Does a department lead have access to the entire bill or only their own share?", ["scope"]],
+    ["If a manager was promoted last week, which job title matters for last year's sign-off?", ["independence"]],
+    ["What makes a positive variance an overspend and how do I handle an unbudgeted category?", ["budgets"]],
+    ["How do I reproduce the previous close when more charges have since arrived?", ["close"]],
+    ["Who can approve a $15,000 purchase and can that person also be the requester?", ["authority", "independence"]],
+    ["For an invoice split between teams, which amount determines authority and what is the director threshold?", ["scope", "authority"]],
+    ["How do I calculate posted vendor spend and which approved budget should I subtract?", ["spend", "budgets"]],
+    ["What should I check before contacting a supplier about a held bill and where should billing disputes go?", ["holds", "escalation"]]
+  ],
+  "hosting-variance": [
+    ["What should I align between periods before comparing one product's hosting allocations?", ["reconciliation"]],
+    ["How can I distinguish an increase in consumption from a higher price per block?", ["rate-and-usage"]],
+    ["Can I use a customer list to distribute unassigned cloud expenses?", ["shared-costs"]],
+    ["What information should I give Finance about an incorrectly coded hosting line?", ["escalation"]],
+    ["A vendor bill arrived late. Which month should I check during reconciliation?", ["reconciliation"]],
+    ["Is a unit price comparison meaningful after we switched billing units?", ["rate-and-usage"]],
+    ["How should I separate refunds from this month's consumption?", ["shared-costs"]],
+    ["Who can confirm a disputed supplier rate?", ["escalation"]],
+    ["How should shared charges be assigned and who investigates a line with the wrong product code?", ["shared-costs", "escalation"]]
+  ],
+  "pipeline-review": [
+    ["Two changes to one opportunity have identical timestamps. Which event wins?", ["snapshot"]],
+    ["Why would a still-open opportunity disappear from my portfolio after reassignment?", ["movement"]],
+    ["Which date drives bookings and what do I send Finance once a contract is signed?", ["handoff"]],
+    ["What evidence should a manager request before accepting a revised date for a past-due deal?", ["manager-review"]],
+    ["How do I reconstruct what was open last month without later wins changing the result?", ["snapshot"]],
+    ["How should I label a lost opportunity when nobody recorded the reason?", ["movement"]],
+    ["Should I use the estimated opportunity amount as the booked contract value?", ["handoff"]],
+    ["Where should account-specific negotiation details be kept during overdue reviews?", ["manager-review"]],
+    ["How do I reconstruct the prior open deals and investigate one that is missing today?", ["snapshot", "movement"]]
+  ]
+}

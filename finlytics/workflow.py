@@ -3,6 +3,8 @@
 import asyncio
 import json
 import re
+from calendar import month_name
+from datetime import date
 from pathlib import Path
 from typing import TypedDict
 
@@ -18,6 +20,7 @@ from .query_execution import (
     ClarificationNeeded,
     QueryDenied,
     execute,
+    next_month,
     validate_report_fields,
 )
 
@@ -51,6 +54,55 @@ def requested_budget_category(question):
     return None
 
 
+# Only route fully specified, single-period budget requests. Anything outside
+# this grammar (multiple periods, exclusions, ratios, etc.) goes to the planner.
+_MONTHS = {name.casefold(): number for number, name in enumerate(month_name) if name}
+_SALES_PERIOD = rf"(?:(?:{'|'.join(_MONTHS)}|q[1-4])(?: 20\d{{2}})?|20\d{{2}}|(?:last|this) (?:month|quarter|year))"
+_BARE_SALES = re.compile(
+    r"(?:please )?(?:(?:can|could|would) you )?"
+    r"(?:(?:(?:show|give|tell|get)(?: me| us)?|what (?:was|were|are|is)|how much were) )?"
+    rf"(?:(?:the|our|my) )?(?:{_SALES_PERIOD} )?(?:total )?sales"
+    rf"(?: numbers?| figures?| total| amount)?(?:(?: for| in| during)? {_SALES_PERIOD})?[?.!]?"
+)
+_PERIOD = rf"(?P<month>{'|'.join(_MONTHS)})\s+(?P<year>20\d{{2}})"
+_BUDGET_SCOPE = (
+    r"(?P<department>engineering|sales|marketing|delivery|procurement|finance)"
+    r"(?:['’]s)?\s+(?P<category>hosting|consulting|marketing|software)\s+budget"
+)
+_BUDGET_REQUESTS = (
+    rf"(?:at|in|for)\s+{_PERIOD}(?:\s+close)?[,]?\s+"
+    rf"(?:show\s+)?how (?:far|much) (?:above or below|over or under)\s+(?:our\s+)?(?:approved\s+)?"
+    rf"{_BUDGET_SCOPE}\s+(?:did we (?:land|finish|spend)|we (?:landed|finished|spent))[.?]?",
+    rf"(?:show|calculate|report)\s+(?:the\s+)?{_BUDGET_SCOPE}\s+variance\s+"
+    rf"(?:for|in)\s+{_PERIOD}[.?]?",
+    rf"(?:show|calculate|report)\s+(?:the\s+)?{_PERIOD}\s+{_BUDGET_SCOPE}\s+variance[.?]?",
+)
+_BUDGET_EVIDENCE = (
+    r"(?:\s+(?:show|include) actual spend and (?:approved )?budget[,]?)?"
+    r"(?:\s+(?:and\s+)?cite (?:the\s+)?"
+    r"(?:budget revision rule|rule for selecting the budget revision))?[.?]?"
+)
+
+
+def explicit_budget_plan(question, catalog):
+    """Compile clear budget requests without asking the model to infer known values."""
+    if not catalog.finance_procedure or "budget_variance" not in {e.metric for e in catalog.evidence}:
+        return None
+    question = " ".join(question.casefold().split())
+    for pattern in _BUDGET_REQUESTS:
+        match = re.fullmatch(pattern + _BUDGET_EVIDENCE, question)
+        if match:
+            start = date(int(match["year"]), _MONTHS[match["month"]], 1)
+            return Plan(
+                kind="query", metric="budget_variance", start=start, end=next_month(start),
+                filters=[
+                    Filter(field="department", value=match["department"].title()),
+                    Filter(field="category", value=match["category"].title()),
+                ],
+            )
+    return None
+
+
 def planning_messages(catalog, question, previous=None, clarifications=None, *, has_cohort=False):
     context = {
         "question": question,
@@ -76,28 +128,45 @@ class State(TypedDict, total=False):
     catalog: CatalogContext
 
 
-async def choose_report_plan(planner, messages, reports):
-    for attempt in range(2):
+async def choose_report_plan(planner, messages, reports, *, checkpoint=None):
+    feedback = (checkpoint or {}).get("validation_feedback")
+    for attempt in range(int(bool(feedback)), 2):
+        if feedback:
+            context = json.loads(messages[-1]["content"])
+            context["validation_feedback"] = feedback
+            messages = [*messages[:-1], {"role": "user", "content": json.dumps(context)}]
         try:
             action = await planner(messages)
             if action.kind == "query":
-                validate_report_fields(action, reports)
+                dimensions = validate_report_fields(action, reports)
+                if action.selection == "inherit" and "customer" not in dimensions:
+                    raise QueryDenied("This report has no customer dimension. Use selection 'new'.")
             return action
         except (InvalidModelReply, QueryDenied) as error:
             if attempt:
                 if isinstance(error, QueryDenied):
                     return Plan(kind="unsupported", message=str(error))
                 raise
-            context = json.loads(messages[-1]["content"])
-            context["validation_feedback"] = str(error)
-            messages = [*messages[:-1], {"role": "user", "content": json.dumps(context)}]
+            feedback = str(error)
+            if checkpoint is not None:
+                checkpoint["validation_feedback"] = feedback
 
 
-async def plan_question(planner, catalog, question, previous=None, clarifications=None, *, cohort=None):
+async def plan_question(planner, catalog, question, previous=None, clarifications=None, *, cohort=None, checkpoint=None):
     # A clarification changes the current request but retains the original question in context.
     current = clarifications[-1]["reply"] if clarifications else question
     if CASH_PAYMENT.search(current):
         return Plan(kind="unsupported")
+    # The glossary has two sales measures. Leave qualified requests and
+    # contextual turns to the planner so a user's choice is never discarded.
+    if (
+        not (previous or clarifications or cohort)
+        and _BARE_SALES.fullmatch(" ".join(current.casefold().split()))
+        and {"bookings", "earned_revenue"} <= {entry.metric for entry in catalog.evidence}
+    ):
+        return Plan(kind="clarify", message="Do you mean signed bookings or earned revenue?")
+    if not clarifications and (explicit := explicit_budget_plan(question, catalog)):
+        return explicit
     if SECTION_REFERENCE.search(current):
         for key, title in catalog.knowledge_documents.items():
             if title.casefold() in current.casefold():
@@ -106,12 +175,16 @@ async def plan_question(planner, catalog, question, previous=None, clarification
         planner,
         planning_messages(catalog, question, previous, clarifications, has_cohort=bool(cohort)),
         [entry.metric for entry in catalog.evidence],
+        checkpoint=checkpoint,
     )
     if action.kind != "query":
         return action
     changes = customer_selection(action, current)
-    if action.metric == "budget_variance" and (category := requested_budget_category(current)):
-        changes["filters"] = [item for item in action.filters if item.field != "category"] + [
+    # A clarification such as "November" must not drop an explicit hosting budget.
+    budget_request = " ".join([question, *(item["reply"] for item in clarifications or [])])
+    if action.metric == "budget_variance" and (category := requested_budget_category(budget_request)):
+        filters = changes.get("filters", action.filters)
+        changes["filters"] = [item for item in filters if item.field != "category"] + [
             Filter(field="category", value=category)
         ]
     return Plan.model_validate({**action.model_dump(), **changes}) if changes else action
@@ -138,12 +211,23 @@ def investigation_graph(db, identity, job, parent, planner=choose_action, on_pro
         return {"catalog": catalog}
 
     async def plan(state):
+        job["checkpoint"] = job.get("checkpoint") or {}
         if job.get("refresh_cutoff") and saved:
             action = Plan.model_validate({**saved, "cutoff": job["refresh_cutoff"]})
+        elif job["checkpoint"].get("plan"):
+            # Recover the already generated plan after a transient execution failure.
+            # The current catalog and SQL execution still enforce permissions.
+            action = Plan.model_validate(job["checkpoint"]["plan"])
+            if action.kind == "query":
+                validate_report_fields(action, [entry.metric for entry in state["catalog"].evidence])
         else:
+            # Retain only validation feedback on a requeue. Rebuild the authorized
+            # catalog on every attempt, including retries after provider throttling.
             action = await plan_question(
-                planner, state["catalog"], job["question"], saved, replies, cohort=cohort
+                planner, state["catalog"], job["question"], saved, replies,
+                cohort=cohort, checkpoint=job["checkpoint"],
             )
+        job["checkpoint"] = {"plan": action.model_dump(mode="json")}
         return {"action": action}
 
     async def answer(state):
@@ -177,7 +261,10 @@ def investigation_graph(db, identity, job, parent, planner=choose_action, on_pro
             if not allowed:
                 return outcome("unsupported", "The requested procedure is unavailable.")
             await progress("checking_policy")
-            return await asyncio.to_thread(answer_policy, db, identity, action, job["question"], scope)
+            # Keep the original subject but give the latest correction priority
+            # for explicit section references and the encoder's input window.
+            policy_question = " ".join([*(reply["reply"] for reply in reversed(replies)), job["question"]])
+            return await asyncio.to_thread(answer_policy, db, identity, action, policy_question, scope)
         if action.kind == "clarify":
             return outcome("clarify", action.message or "Which metric and month should I use?")
         if CASH_PAYMENT.search(question):

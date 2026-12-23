@@ -25,6 +25,7 @@ ACTIVE_CLAIM = """id=:id AND state='running' AND lease_id=:lease
 
 
 TERMINAL_STATES = ("succeeded", "failed", "cancelled", "expired")
+MAX_PROVIDER_CALLS = 3  # Also enforced by app.provider_attempt.number.
 
 
 class ClaimLost(Exception):
@@ -82,7 +83,7 @@ def reserve_model_call(store, payloads, *, job=None):
             """),
                 {"id": job["id"]},
             )
-            if attempt > 3:
+            if attempt > MAX_PROVIDER_CALLS:
                 raise ProviderAttemptsExhausted()
         conn.execute(text("DELETE FROM app.provider_budget WHERE minute < now()-interval '2 minutes'"))
         accepted = conn.scalar(
@@ -186,8 +187,8 @@ def requeue(store, job, delay=0, reason=None, *, budget=False):
         store,
         job,
         f"state='queued', available_at={available}+:delay*interval '1 second', "
-        f"lease_id=NULL, lease_until=NULL{attempts}",
-        {"delay": delay},
+        f"checkpoint=CAST(:checkpoint AS jsonb), lease_id=NULL, lease_until=NULL{attempts}",
+        {"delay": delay, "checkpoint": json.dumps(job["checkpoint"]) if job.get("checkpoint") else None},
     )
     if reason:
         retries.add(1, {"reason": reason})
@@ -203,10 +204,24 @@ def progress(store, job, stage):
 
 @span("result.publish")
 def finish(store, job, state, answer):
+    if state == "awaiting_clarification":
+        # A reply reuses this job's provider budget, even after a planner retry.
+        with store.connect() as conn:
+            calls = conn.scalar(
+                text("SELECT count(*) FROM app.provider_attempt WHERE investigation_id=:id"),
+                {"id": job["id"]},
+            )
+        if calls >= MAX_PROVIDER_CALLS or len(job.get("clarifications", [])) >= 3:
+            state = "failed"
+            answer = {
+                "status": "clarification_limit",
+                "message": "Please start a new question with the metric, date range and filters. "
+                           + (answer.get("message") or ""),
+            }
     change(
         store,
         job,
-        "state=:state, answer=CAST(:answer AS jsonb), lease_until=NULL, lease_id=NULL",
+        "state=:state, answer=CAST(:answer AS jsonb), checkpoint=NULL, lease_until=NULL, lease_id=NULL",
         {"state": state, "answer": json.dumps(answer)},
     )
     labels = {"state": state}

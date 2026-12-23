@@ -108,6 +108,7 @@ async def choose_action(messages, *, reserve=None, endpoint=None, client=None):
                 except (AttributeError, ValueError):
                     code = None
                 if code == "json_validate_failed":
+                    logger.warning("Provider rejected the plan schema output (json_validate_failed)")
                     raise InvalidModelReply("The provider could not generate a plan that matched the schema.")
             response.raise_for_status()
             try:
@@ -122,6 +123,10 @@ async def choose_action(messages, *, reserve=None, endpoint=None, client=None):
             except ValidationError as error:
                 issue = error.errors(include_input=False, include_url=False)[0]
                 field = next(iter(issue["loc"]), None)
+                logger.warning(
+                    "Plan validation failed: field=%s type=%s",
+                    field if field in Plan.model_fields else "plan", issue["type"],
+                )
                 detail = (
                     issue["msg"]
                     if issue["type"] == "value_error"

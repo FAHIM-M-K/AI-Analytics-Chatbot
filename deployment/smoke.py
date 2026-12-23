@@ -4,6 +4,8 @@ import argparse
 import asyncio
 import os
 from contextlib import asynccontextmanager
+from time import monotonic
+from uuid import uuid4
 
 from dotenv import dotenv_values
 from playwright.async_api import Error as PlaywrightError
@@ -74,9 +76,35 @@ async def wait_for_job(page, origin, path, token, *, timeout=60):
 
 
 async def wait_for_answer(page, origin, path, token):
-    job = await wait_for_job(page, origin, path, token)
+    job = await wait_for_job(page, origin, path, token, timeout=150)
     assert job["state"] == "succeeded" and job["answer"]["status"] == "answered", job
     return job["answer"]
+
+
+async def concurrent_reports(page, origin, token):
+    """Exercise queue admission and duplicate delivery without using the model."""
+    question = "Show Engineering hosting budget variance for November 2026."
+    keys = [uuid4().hex for _ in range(3)]
+
+    async def submit(key):
+        response = await page.request.post(
+            origin + "/v1/investigations", data={"question": question},
+            headers={"Authorization": "Bearer " + token, "Idempotency-Key": key},
+        )
+        assert response.status == 202, f"Concurrent submission HTTP {response.status}"
+        return (await response.json())["status_url"]
+
+    started = monotonic()
+    paths = await asyncio.gather(*(submit(key) for key in [*keys, keys[0]]))
+    assert paths[0] == paths[-1] and len(set(paths)) == 3, "Incorrect idempotency handling"
+    accepted = monotonic() - started
+    answers = await asyncio.gather(*(wait_for_answer(page, origin, path, token) for path in paths[:3]))
+    for answer in answers:
+        assert answer["report"] == "budget_variance"
+        assert answer["rows"] and answer["rows"] == answers[0]["rows"]
+        assert "vendor-spend-close-v1.budgets" in answer["evidence_ids"]
+    print(f"4 concurrent submissions accepted in {accepted:.2f}s, including 1 duplicate. "
+          f"3 matching reports completed in {monotonic() - started:.2f}s total.")
 
 
 async def smoke(browser, origin, password, mode, restart_project=None):
@@ -153,6 +181,8 @@ async def smoke(browser, origin, password, mode, restart_project=None):
                     f"{role}: the original saved answer changed after restart"
                 )
         print("API and worker restarted; both original saved answers reopened")
+    async with signed_in_page(browser, origin, "finance", password) as (page, token):
+        await concurrent_reports(page, origin, token)
 
 
 @asynccontextmanager
@@ -175,6 +205,8 @@ async def main(args):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Smoke verification requires assertions. Run Python without -O.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", default=BASE_URL)
     parser.add_argument("--mode", choices=("controlled", "live"), default="controlled")
